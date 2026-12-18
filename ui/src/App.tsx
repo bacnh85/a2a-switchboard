@@ -1,4 +1,4 @@
-import { Route, Switch, useLocation } from "wouter-preact";
+import { Link, Route, Switch, useLocation } from "wouter-preact";
 import { useEffect } from "preact/hooks";
 import { Shell } from "./components/Shell";
 import { Login } from "./pages/Login";
@@ -18,9 +18,9 @@ function NotFound() {
       title="Page not found"
       hint="The console route you opened doesn't exist."
       action={
-        <a href="/">
+        <Link href="/">
           <button class="btn">Back to dashboard</button>
-        </a>
+        </Link>
       }
     />
   );
@@ -48,6 +48,7 @@ export function App() {
         <Route path="/peers/:name" component={PeerDetail} />
         <Route path="/tasks" component={Tasks} />
         <Route path="/logs" component={Logs} />
+        <Route path="/logs/full" component={Logs} />
         <Route path="/chat" component={Chat} />
         <Route path="/settings" component={Settings} />
         <Route component={NotFound} />

@@ -13,6 +13,9 @@ function initial(): Theme {
 }
 
 export const theme = signal<Theme>(initial());
+if (typeof document !== "undefined") {
+  document.documentElement.dataset.theme = theme.value;
+}
 
 export function setTheme(t: Theme) {
   theme.value = t;

@@ -207,20 +207,64 @@ pub async fn logs_export(State(app): State<AppState>, Query(q): Query<LogsQuery>
         .into_response()
 }
 
+fn host_is_local(headers: &HeaderMap) -> bool {
+    let Some(val) = headers.get(axum::http::header::HOST) else {
+        return true;
+    };
+    let Ok(raw) = val.to_str() else {
+        return false;
+    };
+    let raw = raw.trim();
+    let host = if raw.starts_with('[') {
+        match raw.find(']') {
+            Some(end) => &raw[..=end],
+            None => return false,
+        }
+    } else if raw.matches(':').count() == 1 {
+        raw.split(':').next().unwrap_or("")
+    } else {
+        raw
+    };
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "[::1]" | "::1"
+    )
+}
+
 /// GET /metrics — Prometheus text format (v0.0.4). Token-gated: localhost or
-/// any valid token (gateway/bootstrap, or a peer's per-peer caller token).
-/// Counters are bumped in log_route; gauges read live state.
+/// any valid token (gateway/bootstrap, or an accepted peer's caller token) or
+/// valid admin session cookie. Reverse-proxy headers, non-local Host, or
+/// `metrics_require_auth` force auth even when bound to localhost.
 pub async fn metrics(State(app): State<AppState>, headers: HeaderMap) -> Response {
-    if !is_localhost() {
-        let Some(token) = crate::auth::extract_token(&headers) else {
-            return crate::auth::unauthorized();
-        };
-        let (gateway, bootstrap) = {
-            let inner = app.inner.read().await;
-            (inner.gateway_token.clone(), inner.bootstrap_token.clone())
-        };
-        if !crate::peers::authorized_token(&app, &token, &gateway, &bootstrap).await {
-            return crate::auth::forbidden();
+    let has_proxy_hdr = [
+        "x-forwarded-for",
+        "forwarded",
+        "x-real-ip",
+        "x-forwarded-proto",
+        "x-forwarded-host",
+    ]
+    .iter()
+    .any(|h| headers.contains_key(*h));
+    let needs_auth = !is_localhost()
+        || app
+            .metrics_require_auth
+            .load(std::sync::atomic::Ordering::Relaxed)
+        || has_proxy_hdr
+        || !host_is_local(&headers);
+    if needs_auth {
+        let has_session =
+            crate::login::session_token(&headers).is_some_and(|t| app.session_valid(&t));
+        if !has_session {
+            let Some(token) = crate::auth::extract_token(&headers) else {
+                return crate::auth::unauthorized();
+            };
+            let (gateway, bootstrap) = {
+                let inner = app.inner.read().await;
+                (inner.gateway_token.clone(), inner.bootstrap_token.clone())
+            };
+            if !crate::peers::authorized_token(&app, &token, &gateway, &bootstrap).await {
+                return crate::auth::forbidden();
+            }
         }
     }
     let mut counters: Vec<(String, u64)> = {
@@ -294,6 +338,9 @@ pub(crate) async fn set_state(app: &AppState, name: &str, state: PeerState) {
             p.state = state;
         }
     }
+    if state != PeerState::Accepted {
+        app.channels.drop_all(name);
+    }
     app.persist().await;
 }
 
@@ -311,6 +358,7 @@ pub async fn reject_peer(State(app): State<AppState>, Path(name): Path<String>) 
             .peers
             .retain(|p| !(p.name == name && p.state == PeerState::Pending));
     }
+    app.channels.drop_all(&name);
     app.persist().await;
     app.emit_peers("reject", &name);
     Redirect::to("/peers")
@@ -330,6 +378,7 @@ pub async fn delete_peer(State(app): State<AppState>, Path(name): Path<String>) 
             r.members.retain(|m| m != &name);
         }
     }
+    app.channels.drop_all(&name);
     app.persist().await;
     app.emit_peers("delete", &name);
     Redirect::to("/peers")
@@ -357,10 +406,12 @@ pub async fn set_password(
     }
     let cur = f.current.as_deref().filter(|s| !s.is_empty());
     match app.set_admin_password(cur, &f.new).await {
-        Ok(()) => Redirect::to("/settings?pw=ok"),
-        Err(_) => Redirect::to("/settings?pw=error"),
+        Ok(()) => {
+            let tok = app.create_session();
+            crate::login::session_response(Redirect::to("/settings?pw=ok"), tok)
+        }
+        Err(_) => Redirect::to("/settings?pw=error").into_response(),
     }
-    .into_response()
 }
 
 pub async fn regenerate_bootstrap(State(app): State<AppState>) -> Redirect {
@@ -473,14 +524,8 @@ pub async fn sse_events(
     Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
 }
 
-/// Read the persistent routing log (routing.jsonl) — the full audit trail,
-/// not just the in-memory ring. Missing/corrupt tail lines are skipped.
+/// Read the persistent routing log (routing.jsonl.1 + routing.jsonl) — the
+/// full audit trail, not just the in-memory ring. Missing/corrupt lines are skipped.
 pub fn read_routing_log(data_dir: &std::path::Path) -> Vec<RouteEntry> {
-    let path = data_dir.join("routing.jsonl");
-    let Ok(raw) = std::fs::read_to_string(&path) else {
-        return Vec::new();
-    };
-    raw.lines()
-        .filter_map(|l| serde_json::from_str::<RouteEntry>(l).ok())
-        .collect()
+    crate::state::read_ndjson_rotated(data_dir, "routing.jsonl")
 }

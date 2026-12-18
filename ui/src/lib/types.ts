@@ -12,6 +12,9 @@ export interface Peer {
   last_ip: string | null;
   reg_ip: string | null;
   auto_accepted: boolean;
+  last_error?: string | null;
+  last_probe_ts?: number | null;
+  last_ok_ts?: number | null;
   card: Record<string, unknown> | null;
 }
 
@@ -94,7 +97,6 @@ export interface PeerDetail {
   channel: boolean;
   reqs_1h: number;
   last_activity: number | null;
-  series: number[];
   card: {
     name: string;
     description: string;
@@ -104,7 +106,6 @@ export interface PeerDetail {
     push: boolean | null;
     sth: boolean | null;
     skills: CardSkill[];
-    raw: string;
   } | null;
   traffic: RouteEntry[];
   traffic_total: number;
@@ -116,6 +117,7 @@ export interface LogsPayload {
   entries: RouteEntry[];
   total_matched: number;
   next_before_ts: number | null;
+  next_cursor?: string | null;
 }
 
 export interface TaskHistoryItem {
@@ -130,6 +132,7 @@ export interface TaskEntry {
   src: string;
   dst: string;
   state: string;
+  a2a: boolean;
   created_ts: number;
   updated_ts: number;
   request_preview: string | null;

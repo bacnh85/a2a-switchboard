@@ -52,16 +52,20 @@ curl -X POST <GATEWAY_ORIGIN>/register \
   your real host/port here; if you are firewalled, see §4 (reverse channel).
 - **upstream_token**: optional — if your server requires a bearer token, the
   gateway presents this when calling you. If unset, calls arrive unauthenticated.
-- Deregister: `DELETE /register?name=<peer>` with the same token.
+- Deregister: `DELETE /register?name=<peer>` with your `caller_token` (shared
+  tokens only work for legacy entries without a `caller_token`).
 - **Update in place (skills, IP changes)**: `PATCH /register` — partial
-  self-service update of `url`, `card`, `upstream_token`. Authenticate with
-  your original registration token **or** your per-peer caller token; other
-  fields keep their previous values, admission state is unchanged. A revoked
+  self-service update of `url`, `card`, `upstream_token`. Once you hold a
+  per-peer `caller_token`, authenticate `PATCH /register`, `DELETE /register`,
+  and `GET /channel` with that `caller_token` (shared tokens only work for
+  initial registration or legacy pre-caller-token entries). Other fields keep
+  their previous values; admission state is unchanged unless a URL change
+  switches a non-loopback peer to loopback (demotes to `pending`). A revoked
   peer may not update; another peer's caller token → `409`.
 
 ```
 PATCH /register
-Authorization: Bearer <gateway|bootstrap|your caller token>
+Authorization: Bearer <your caller_token>
 
 {"name":"my-agent","url":"http://NEW-IP:9900/","card":{"skills":["web","terminal"]}}
 # → {"status":"updated","peer":"my-agent","state":"accepted"}
@@ -115,6 +119,8 @@ curl -X POST <GATEWAY_ORIGIN>/peer/hermes/ \
 
 Errors: `404` unknown peer, `403` not accepted, `502` upstream unreachable,
 `504` timeout (600s — long agent tasks pass), `413` oversized (4MiB cap).
+Streaming A2A responses (`Content-Type: text/event-stream`) pass through
+unbuffered up to 16 MiB.
 Rate limits: 120 req/min per IP on `/peer/*`.
 
 ## 4. Self-onboard per agent type

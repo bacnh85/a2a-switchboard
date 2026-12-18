@@ -1,10 +1,10 @@
 import type { ComponentChildren } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
-import { useLocation } from "wouter-preact";
+import { Link, useLocation } from "wouter-preact";
 import { theme, toggleTheme } from "../lib/theme";
 import { auth, notifications, refreshNotifications } from "../lib/store";
 import { apiPost } from "../lib/api";
-import { sseStart } from "../lib/sse";
+import { onSse, sseStart } from "../lib/sse";
 import { BrandMark, Conn, Icon, Toasts } from "./ui";
 
 const NAV = [
@@ -71,7 +71,7 @@ function Bell() {
               <div style="padding:22px;text-align:center;color:var(--muted);font-size:0.84rem">All clear — nothing needs attention.</div>
             ) : (
               items.map((n, i) => (
-                <a
+                <Link
                   key={i}
                   class="bell-item unread"
                   href={n.href}
@@ -85,7 +85,7 @@ function Bell() {
                     </div>
                     <div class="b-sub">{n.detail}</div>
                   </span>
-                </a>
+                </Link>
               ))
             )}
           </div>
@@ -104,7 +104,15 @@ export function Shell(props: { title?: string; children: ComponentChildren }) {
     sseStart();
     refreshNotifications();
     const iv = setInterval(refreshNotifications, 30_000);
-    return () => clearInterval(iv);
+    const offPeers = onSse("peers", () => refreshNotifications());
+    const offRoute = onSse("route", (ev) => {
+      if (ev.entry.status >= 400 || ev.entry.task_state) refreshNotifications();
+    });
+    return () => {
+      clearInterval(iv);
+      offPeers();
+      offRoute();
+    };
   }, []);
 
   const title = props.title ?? TITLES[loc] ?? "a2a-switchboard";
@@ -127,7 +135,7 @@ export function Shell(props: { title?: string; children: ComponentChildren }) {
           </span>
         </div>
         {NAV.map((n) => (
-          <a key={n.href} href={n.href} class={`nav-item${isActivePath(loc, n.href) ? " active" : ""}`} onClick={() => setMenuOpen(false)}>
+          <Link key={n.href} href={n.href} class={`nav-item${isActivePath(loc, n.href) ? " active" : ""}`} onClick={() => setMenuOpen(false)}>
             <span class="nav-ico">
               <Icon name={n.icon} />
             </span>
@@ -135,7 +143,7 @@ export function Shell(props: { title?: string; children: ComponentChildren }) {
             {n.href === "/peers" && notifications.value.items.some((i) => i.kind === "pending") && (
               <span class="nav-badge">!</span>
             )}
-          </a>
+          </Link>
         ))}
         <div class="sidebar-foot">
           <span>v{auth.value?.version ?? "–"}</span>

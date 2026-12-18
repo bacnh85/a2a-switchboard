@@ -15,8 +15,8 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   let res: Response;
   try {
     res = await fetch(path, {
-      headers: { accept: "application/json", ...(init?.headers ?? {}) },
       ...init,
+      headers: { accept: "application/json", ...(init?.headers ?? {}) },
     });
   } catch (e) {
     throw new ApiError(0, "network error — is the gateway up?");
@@ -38,6 +38,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     }
     throw new ApiError(res.status, msg);
   }
+  bounced = false;
   if (res.status === 204) return undefined as T;
   return (await res.json()) as T;
 }

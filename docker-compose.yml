@@ -20,7 +20,7 @@ services:
       # - AGW_ROUTING_LOG_MAX_MB=64
       # - AGW_AUDIT_PREVIEWS=true
     healthcheck:
-      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/9920 && echo >&3"]
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/9920 && printf 'GET /healthz HTTP/1.0\\r\\nHost: 127.0.0.1\\r\\n\\r\\n' >&3 && head -n 1 <&3 | grep -q '200'"]
       interval: 30s
       timeout: 5s
       retries: 3

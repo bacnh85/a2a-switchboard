@@ -1,4 +1,5 @@
 import { useEffect, useState } from "preact/hooks";
+import { Link, useSearch } from "wouter-preact";
 import { apiGet, apiPost, qs } from "../lib/api";
 import { onSse } from "../lib/sse";
 import { isTaskActive, shortId, taskStateDisplay, taskTone } from "../lib/format";
@@ -13,12 +14,24 @@ const TABS = [
 ];
 
 export function Tasks() {
-  const initial = new URLSearchParams(location.search);
-  const [tab, setTab] = useState(initial.get("state") === "input-required" ? "input-required" : "active");
+  const search = useSearch();
+  const initial = new URLSearchParams(search);
+  const [tab, setTab] = useState(
+    initial.get("state") === "input-required" || initial.get("state") === "closed" || initial.get("state") === ""
+      ? (initial.get("state") as string)
+      : "active",
+  );
   const [q, setQ] = useState(initial.get("q") ?? "");
   const [data, setData] = useState<TasksPayload | null>(null);
   const [error, setError] = useState("");
   const [sel, setSel] = useState<TaskEntry | null>(null);
+
+  useEffect(() => {
+    const u = new URLSearchParams(search);
+    const st = u.get("state");
+    setTab(st === "input-required" || st === "closed" || st === "" ? st : "active");
+    setQ(u.get("q") ?? "");
+  }, [search]);
 
   const stateParam = tab === "active" ? "active" : tab === "closed" ? "closed" : tab === "input-required" ? "input-required" : "";
 
@@ -26,6 +39,7 @@ export function Tasks() {
     apiGet<TasksPayload>(`/api/tasks${qs({ state: stateParam, q, n: 300 })}`)
       .then((d) => {
         setData(d);
+        setSel((cur) => (cur ? d.tasks.find((x) => x.id === cur.id) ?? cur : null));
         setError("");
       })
       .catch((e) => setError(e instanceof Error ? e.message : String(e)));
@@ -102,12 +116,12 @@ export function Tasks() {
                       {shortId(t.id, 10, 6)}
                     </td>
                     <td class="mono">
-                      <a
+                      <Link
                         href={`/peers/${encodeURIComponent(t.dst)}`}
                         onClick={(e) => e.stopPropagation()}
                       >
                         {t.dst}
-                      </a>
+                      </Link>
                     </td>
                     <td class="mono hide-sm">{t.src}</td>
                     <td>
@@ -136,14 +150,14 @@ function TaskDetail(props: { t: TaskEntry; onClose: () => void; onUpdated: (t: T
   const t = props.t;
   const [reply, setReply] = useState("");
   const [as, setAs] = useState("");
-  const [humans, setHumans] = useState<{ name: string }[]>([]);
+  const [humans, setHumans] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const active = isTaskActive(t.state);
 
   useEffect(() => {
-    apiGet<{ humans: { name: string }[] }>("/api/chat/state").then((s) => {
+    apiGet<{ humans: string[] }>("/api/chat/state").then((s) => {
       setHumans(s.humans);
-      if (s.humans.length > 0) setAs((a) => a || s.humans[0].name);
+      if (s.humans.length > 0) setAs((a) => a || s.humans[0]);
     });
   }, []);
 
@@ -189,7 +203,7 @@ function TaskDetail(props: { t: TaskEntry; onClose: () => void; onUpdated: (t: T
         )}
         <dt>agent</dt>
         <dd>
-          <a href={`/peers/${encodeURIComponent(t.dst)}`}>{t.dst}</a>
+          <Link href={`/peers/${encodeURIComponent(t.dst)}`}>{t.dst}</Link>
         </dd>
         <dt>caller</dt>
         <dd>{t.src}</dd>
@@ -233,7 +247,13 @@ function TaskDetail(props: { t: TaskEntry; onClose: () => void; onUpdated: (t: T
       {active ? (
         <>
           <h3 style="margin-bottom:8px">Operator intervention</h3>
-          {taskStateDisplay(t.state) === "input-required" && (
+          {!t.context_id && (
+            <p style="margin:0 0 10px;color:var(--muted);font-size:0.84rem">
+              This task carries no A2A context id, so inline reply is disabled — continue in{" "}
+              <Link href={`/chat?conv=dm:${encodeURIComponent(t.dst)}`}>Chat with {t.dst}</Link>.
+            </p>
+          )}
+          {t.context_id && taskStateDisplay(t.state) === "input-required" && (
             <p style="margin:0 0 10px;color:var(--warn);font-size:0.84rem">
               The agent asked for input — answer below and the gateway will deliver it as a follow-up <span class="mono">message/send</span> on this task's context.
             </p>
@@ -242,24 +262,37 @@ function TaskDetail(props: { t: TaskEntry; onClose: () => void; onUpdated: (t: T
             <div class="field-row" style="margin-bottom:8px">
               <div class="field" style="max-width:180px">
                 <label>Reply as</label>
-                <select class="input" value={as} onChange={(e) => setAs((e.target as HTMLSelectElement).value)}>
+                <select class="input" value={as} disabled={!t.context_id || busy} onChange={(e) => setAs((e.target as HTMLSelectElement).value)}>
                   {humans.length === 0 && <option value="">gateway</option>}
                   {humans.map((h) => (
-                    <option key={h.name} value={h.name}>
-                      {h.name}
+                    <option key={h} value={h}>
+                      {h}
                     </option>
                   ))}
                 </select>
               </div>
             </div>
             <div class="field">
-              <textarea class="input" rows={3} placeholder="Message to the agent…" value={reply} onInput={(e) => setReply((e.target as HTMLTextAreaElement).value)} />
+              <textarea
+                class="input"
+                rows={3}
+                disabled={!t.context_id || busy}
+                placeholder={t.context_id ? "Message to the agent…" : "Inline reply unavailable (no A2A context id)"}
+                value={reply}
+                onInput={(e) => setReply((e.target as HTMLTextAreaElement).value)}
+              />
             </div>
             <div style="display:flex;gap:8px">
-              <Btn variant="primary" type="submit" disabled={busy || !reply.trim() || !as}>
+              <Btn variant="primary" type="submit" disabled={!t.context_id || busy || !reply.trim() || !as}>
                 Send reply
               </Btn>
-              <Btn variant="danger" onClick={cancel} disabled={busy}>
+              <Btn
+                variant="danger"
+                type="button"
+                onClick={cancel}
+                disabled={busy || !t.a2a}
+                title={!t.a2a ? "Only real A2A task IDs can be canceled" : undefined}
+              >
                 Cancel task
               </Btn>
             </div>

@@ -1,4 +1,35 @@
 use crate::state::{now, AppState, PeerKind, PeerState};
+use futures_util::stream::StreamExt as _;
+use reqwest::StatusCode;
+use std::sync::atomic::Ordering;
+
+enum ProbeOutcome {
+    Healthy,
+    NotFound(String),
+    Unhealthy(String),
+}
+
+async fn probe_card_url(app: &AppState, target: &str, ut: Option<&str>) -> ProbeOutcome {
+    let allow_loopback = app.allow_loopback_urls.load(Ordering::Relaxed);
+    if let Err(msg) = crate::state::check_egress_url(target, allow_loopback).await {
+        return ProbeOutcome::Unhealthy(pe_msg_trunc(&format!("egress blocked: {msg}")));
+    }
+    let mut req = app
+        .http
+        .get(target)
+        .timeout(std::time::Duration::from_secs(5));
+    if let Some(tok) = ut {
+        req = req.bearer_auth(tok);
+    }
+    match req.send().await {
+        Ok(r) if r.status().is_success() => ProbeOutcome::Healthy,
+        Ok(r) if r.status() == StatusCode::NOT_FOUND => {
+            ProbeOutcome::NotFound(format!("probe: HTTP {}", r.status()))
+        }
+        Ok(r) => ProbeOutcome::Unhealthy(format!("probe: HTTP {}", r.status())),
+        Err(e) => ProbeOutcome::Unhealthy(pe_msg_trunc(&format!("probe: {e}"))),
+    }
+}
 
 /// Periodically probe each accepted peer's agent card; feed health + last_seen.
 pub fn spawn(app: AppState, interval_sec: u64) {
@@ -6,7 +37,7 @@ pub fn spawn(app: AppState, interval_sec: u64) {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(interval_sec.max(1)));
         loop {
             tick.tick().await;
-            let urls: Vec<(String, String)> = app
+            let targets: Vec<(String, String, Option<String>)> = app
                 .inner
                 .read()
                 .await
@@ -14,36 +45,40 @@ pub fn spawn(app: AppState, interval_sec: u64) {
                 .iter()
                 // Humans have no upstream endpoint to probe.
                 .filter(|p| p.state == PeerState::Accepted && p.kind != PeerKind::Human)
-                .map(|p| (p.name.clone(), p.url.clone()))
+                .map(|p| (p.name.clone(), p.url.clone(), p.upstream_token.clone()))
                 .collect();
-            for (name, base) in urls {
-                // Channel peers may be unreachable by URL by construction —
-                // a live channel IS the health signal.
-                if app.channels.has(&name) {
-                    apply_health(&app, &name, true, None).await;
-                    continue;
-                }
-                let target = format!("{}/.well-known/agent-card.json", base.trim_end_matches('/'));
-                match app
-                    .http
-                    .get(&target)
-                    .timeout(std::time::Duration::from_secs(5))
-                    .send()
-                    .await
-                {
-                    Ok(r) if r.status().is_success() => {
-                        apply_health(&app, &name, true, None).await;
+            futures_util::stream::iter(targets)
+                .for_each_concurrent(8, |(name, base, ut)| {
+                    let app = app.clone();
+                    async move {
+                        // Channel peers may be unreachable by URL by construction —
+                        // a live channel IS the health signal.
+                        if app.channels.has(&name) {
+                            apply_health(&app, &name, true, None).await;
+                            return;
+                        }
+                        let base_trimmed = base.trim_end_matches('/');
+                        let primary = format!("{base_trimmed}/.well-known/agent-card.json");
+                        let outcome = match probe_card_url(&app, &primary, ut.as_deref()).await {
+                            ProbeOutcome::NotFound(_) => {
+                                let fallback = format!("{base_trimmed}/.well-known/agent.json");
+                                match probe_card_url(&app, &fallback, ut.as_deref()).await {
+                                    ProbeOutcome::NotFound(msg) | ProbeOutcome::Unhealthy(msg) => {
+                                        ProbeOutcome::Unhealthy(msg)
+                                    }
+                                    ProbeOutcome::Healthy => ProbeOutcome::Healthy,
+                                }
+                            }
+                            other => other,
+                        };
+                        match outcome {
+                            ProbeOutcome::Healthy => apply_health(&app, &name, true, None).await,
+                            ProbeOutcome::Unhealthy(msg) => set_unhealthy(&app, &name, &msg).await,
+                            ProbeOutcome::NotFound(_) => {}
+                        }
                     }
-                    Ok(r) => {
-                        let msg = format!("probe: HTTP {}", r.status());
-                        set_unhealthy(&app, &name, &msg).await;
-                    }
-                    Err(e) => {
-                        let msg = format!("probe: {e}");
-                        set_unhealthy(&app, &name, &pe_msg_trunc(&msg)).await;
-                    }
-                }
-            }
+                })
+                .await;
         }
     });
 }

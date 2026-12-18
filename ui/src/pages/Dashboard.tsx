@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "preact/hooks";
+import { Link } from "wouter-preact";
 import { apiGet, qs } from "../lib/api";
 import { onSse } from "../lib/sse";
 import { fmtBytes, fmtMs, taskStateDisplay, taskTone } from "../lib/format";
@@ -44,8 +45,17 @@ export function Dashboard() {
 
   // live events: optimistic bumps + fresh recent entries
   useEffect(() => {
-    return onSse("route", () => {
-      setSummary((s) => (s ? { ...s, routed: s.routed + 1 } : s));
+    return onSse("route", (ev) => {
+      setSummary((s) =>
+        s
+          ? {
+              ...s,
+              routed: s.routed + 1,
+              errors: s.errors + (ev.entry.status >= 400 ? 1 : 0),
+              recent: [ev.entry, ...s.recent].slice(0, 40),
+            }
+          : s,
+      );
     });
   }, []);
   useEffect(() => {
@@ -99,7 +109,7 @@ export function Dashboard() {
     <div>
       {/* KPI row */}
       <div class="kpis">
-        <a class="kpi" href="/logs">
+        <Link class="kpi" href="/logs">
           <span class="kpi-value">
             {s.routed}
             <span class="kpi-unit">/ {fmtWindow(windowSec)}</span>
@@ -113,34 +123,34 @@ export function Dashboard() {
           <span class="kpi-spark">
             <Sparkline values={routedSeries} />
           </span>
-        </a>
-        <a class="kpi" href="/logs?errors=1">
+        </Link>
+        <Link class="kpi" href="/logs?errors=1">
           <span class={`kpi-value ${s.errors > 0 ? "bad" : ""}`}>{s.errors}</span>
           <span class="kpi-label">errors{routedSeries.length > 0 ? ` · ${s.err_pct}% of traffic` : ""}</span>
           <span class="kpi-spark">
             <Sparkline values={errSeries} tone={s.errors > 0 ? "bad" : undefined} />
           </span>
-        </a>
+        </Link>
         <div class="kpi">
           <span class="kpi-value">{s.p95 != null ? fmtMs(s.p95) : "—"}</span>
           <span class="kpi-label">p95 latency{s.p50 != null ? ` · p50 ${fmtMs(s.p50)}` : ""}</span>
         </div>
-        <a class="kpi" href="/peers">
+        <Link class="kpi" href="/peers">
           <span class={`kpi-value ${s.pending > 0 ? "warn" : ""}`}>{s.pending}</span>
           <span class="kpi-label">pending approval</span>
-        </a>
-        <a class="kpi" href="/peers">
+        </Link>
+        <Link class="kpi" href="/peers">
           <span class="kpi-value">
             {s.peers_up}
             <span class="kpi-unit">/ {s.peers_total}</span>
           </span>
           <span class="kpi-label">peers healthy{s.channels > 0 ? ` · ${s.channels} reverse ⛓` : ""}</span>
-        </a>
+        </Link>
         {s.input_required > 0 && (
-          <a class="kpi" href="/tasks?state=input-required">
+          <Link class="kpi" href="/tasks?state=input-required">
             <span class="kpi-value warn">{s.input_required}</span>
             <span class="kpi-label">tasks need input</span>
-          </a>
+          </Link>
         )}
       </div>
 
@@ -182,9 +192,9 @@ export function Dashboard() {
             <input type="checkbox" checked={errorsOnly} onChange={(e) => setErrorsOnly((e.target as HTMLInputElement).checked)} />
             errors only
           </label>
-          <a href="/logs" class="hint" style="text-decoration:underline">
+          <Link href="/logs" class="hint" style="text-decoration:underline">
             Full audit log
-          </a>
+          </Link>
         </div>
         <div class="panel" style="padding:6px 12px">
           {recent.length === 0 ? (
@@ -266,7 +276,7 @@ export function RouteDetail(props: { e: RouteEntry; onClose: () => void }) {
           <>
             <dt>task id</dt>
             <dd>
-              <a href={`/tasks?q=${encodeURIComponent(e.task_id)}`}>{e.task_id}</a>
+              <Link href={`/tasks?q=${encodeURIComponent(e.task_id)}`}>{e.task_id}</Link>
             </dd>
           </>
         )}
@@ -296,7 +306,7 @@ export function RouteDetail(props: { e: RouteEntry; onClose: () => void }) {
         </>
       )}
       <p style="margin-top:16px">
-        <a href={`/logs?src=${encodeURIComponent(e.src)}&dst=${encodeURIComponent(e.dst)}`}>Find related entries in the full audit log →</a>
+        <Link href={`/logs?src=${encodeURIComponent(e.src)}&dst=${encodeURIComponent(e.dst)}`}>Find related entries in the full audit log →</Link>
       </p>
     </SlideOver>
   );

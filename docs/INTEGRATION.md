@@ -59,13 +59,23 @@ Responses:
 {"status":"updated","peer":"hermes","state":"accepted"}      // re-register, same identity
 ```
 
-- Re-registering the same name + token refreshes url/card and keeps admission
-  state.
-- Partial update (IP change, skills refresh): `PATCH /register` with the same
-  token — or the peer's own `caller_token` — and only the fields to change
-  (`name` required, `url`/`card`/`upstream_token` optional).
+- `POST /register` only accepts `gateway` or `bootstrap` tokens (a
+  `caller_token` returns `401 Unauthorized`, and a shared token attempting to
+  re-register a peer that already holds a `caller_token` gets `409 Conflict`).
+  For legacy entries without a `caller_token`, re-registering with the same
+  shared token refreshes url/card and keeps admission state (unless a URL
+  change triggers re-approval).
+- Once a peer holds a `caller_token`, self-service updates and channel
+  management use `PATCH /register`, `DELETE /register`, and `GET /channel`
+  (plus `POST /channel/response/{id}`) with its `caller_token` (shared tokens
+  only work for initial registration or legacy pre-`caller_token` entries).
+- Partial update (IP change, skills refresh): `PATCH /register` with the
+  peer's `caller_token` (or original shared token only for legacy
+  pre-`caller_token` entries) and only the fields to change (`name` required,
+  `url`/`card`/`upstream_token` optional).
 - A name claimed by a different token → `409 Conflict`.
-- Deregister: `DELETE /register?name=<peer>` with the same token.
+- Deregister: `DELETE /register?name=<peer>` with the peer's `caller_token`
+  (or original shared token only for legacy entries).
 
 ### pi-a2a (Pi) example
 
@@ -134,6 +144,9 @@ Authorization: Bearer <token>
 The switchboard proxies to the peer's **pinned registration URL** with the
 peer's `upstream_token` (if registered). Deny-by-default: only *accepted*
 peers' URLs are ever contacted; redirects are never followed; only http/https.
+Upstream SSE responses (`Content-Type: text/event-stream`, e.g. A2A
+`message/stream`) pass through unbuffered (capped at 16 MiB) instead of waiting
+for stream completion.
 
 ```bash
 curl -X POST http://switchboard:9920/peer/hermes/ \
@@ -152,8 +165,11 @@ an **outbound** SSE connection and the switchboard delivers requests down it.
 
 ```
 GET /channel?name=<peer>            (SSE, held open)
-Authorization: Bearer <token>
+Authorization: Bearer <caller_token>
 ```
+
+Once a peer holds a `caller_token`, `GET /channel` requires that per-peer
+`caller_token` (shared tokens only work for legacy entries without one).
 
 Event sequence:
 

@@ -2,8 +2,8 @@ use crate::auth::{
     classify_token, extract_token, forbidden, too_many, unauthorized, ClientIp, TokenKind,
 };
 use crate::state::{
-    dm_conv, fingerprint, gen_token, now, validate_url, AppState, ChatMessage, Peer, PeerKind,
-    PeerState,
+    check_egress_url, dm_conv, fingerprint, gen_token, now, url_is_loopback, validate_peer_url,
+    AppState, ChatMessage, Peer, PeerKind, PeerState,
 };
 use axum::body::Bytes;
 use axum::extract::{Query, State};
@@ -70,7 +70,10 @@ pub async fn register(
             "name must be 1-64 chars of [a-zA-Z0-9._-]",
         );
     }
-    if let Err(e) = validate_url(&reg.url) {
+    let allow_loopback = app
+        .allow_loopback_urls
+        .load(std::sync::atomic::Ordering::Relaxed);
+    if let Err(e) = validate_peer_url(&reg.url, allow_loopback) {
         return err(StatusCode::UNPROCESSABLE_ENTITY, &format!("url: {e}"));
     }
     if let Some(t) = reg.upstream_token.as_deref() {
@@ -100,10 +103,16 @@ pub async fn register(
                 "peer name already registered by another identity",
             );
         }
-        // Same identity re-registering: refresh url/card/upstream token, keep admission state.
+        // Same identity re-registering: refresh url/card/upstream token, keep admission state
+        // unless a URL change triggers re-approval.
         // Mint the per-peer caller token if missing (peers registered before
         // the upgrade have none until their next heartbeat).
-        let real_state = existing.state;
+        let demoted = should_demote_on_url_change(&app, existing, &reg.url);
+        let real_state = if demoted {
+            PeerState::Pending
+        } else {
+            existing.state
+        };
         let minted = existing.caller_token.is_none();
         let peer = Peer {
             url: reg.url.clone(),
@@ -113,10 +122,14 @@ pub async fn register(
                 .clone()
                 .or_else(|| existing.upstream_token.clone()),
             caller_token: existing.caller_token.clone().or_else(|| Some(gen_token())),
+            state: real_state,
             ..existing.clone()
         };
         inner.peers[idx] = peer;
         drop(inner);
+        if demoted {
+            app.channels.drop_all(&name);
+        }
         app.persist().await;
         app.emit_peers("register", &name);
         let state_s = match real_state {
@@ -202,8 +215,12 @@ pub async fn deregister(
         .peers
         .retain(|p| p.name != q.name || !may_manage(&caller, p, &fp));
     let removed = before - inner.peers.len();
+    if removed > 0 {
+        for r in &mut inner.rooms {
+            r.members.retain(|m| m != &q.name);
+        }
+    }
     drop(inner);
-    app.persist().await;
     if removed == 0 {
         // Registered but not manageable by this identity: report the same
         // "not yours" outcome without distinguishing it from unknown names.
@@ -212,6 +229,9 @@ pub async fn deregister(
             "no such peer registered by this identity",
         );
     }
+    app.channels.drop_all(&q.name);
+    app.persist().await;
+    app.emit_peers("delete", &q.name);
     (
         StatusCode::OK,
         Json(serde_json::json!({"status": "deregistered", "peer": q.name})),
@@ -247,8 +267,11 @@ pub async fn update(
         return unauthorized();
     };
     let name = p.name.trim().to_string();
+    let allow_loopback = app
+        .allow_loopback_urls
+        .load(std::sync::atomic::Ordering::Relaxed);
     if let Some(u) = p.url.as_deref() {
-        if let Err(e) = validate_url(u) {
+        if let Err(e) = validate_peer_url(u, allow_loopback) {
             return err(StatusCode::UNPROCESSABLE_ENTITY, &format!("url: {e}"));
         }
     }
@@ -290,9 +313,14 @@ pub async fn update(
     if inner.peers[idx].state == PeerState::Revoked {
         return forbidden();
     }
+    let mut demoted = false;
     {
         let peer = &mut inner.peers[idx];
         if let Some(u) = p.url {
+            if should_demote_on_url_change(&app, peer, &u) {
+                peer.state = PeerState::Pending;
+                demoted = true;
+            }
             peer.url = u;
         }
         if let Some(c) = p.card {
@@ -306,7 +334,13 @@ pub async fn update(
     }
     let state = inner.peers[idx].state;
     drop(inner);
+    if demoted {
+        app.channels.drop_all(&name);
+    }
     app.persist().await;
+    if demoted {
+        app.emit_peers("register", &name);
+    }
     let state_s = match state {
         PeerState::Pending => "pending",
         PeerState::Accepted => "accepted",
@@ -317,6 +351,25 @@ pub async fn update(
         Json(serde_json::json!({"status":"updated", "peer": name, "state": state_s})),
     )
         .into_response()
+}
+
+fn should_demote_on_url_change(app: &AppState, peer: &Peer, new_url: &str) -> bool {
+    if new_url == peer.url || peer.state != PeerState::Accepted || peer.auto_accepted {
+        return false;
+    }
+    if app
+        .reapprove_on_url_change
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return true;
+    }
+    let old_was_loopback = url::Url::parse(&peer.url)
+        .map(|parsed| url_is_loopback(&parsed))
+        .unwrap_or(false);
+    let new_is_loopback = url::Url::parse(new_url)
+        .map(|parsed| url_is_loopback(&parsed))
+        .unwrap_or(false);
+    !old_was_loopback && new_is_loopback
 }
 
 #[derive(Deserialize)]
@@ -342,26 +395,42 @@ async fn inner2(app: &AppState, name: &str) -> Option<String> {
         .and_then(|p| p.caller_token.clone())
 }
 
-/// True when the token is the gateway/bootstrap token OR a peer's caller token.
+/// True when the token is the gateway/bootstrap token OR an accepted peer's caller token.
 pub async fn authorized_token(app: &AppState, token: &str, gateway: &str, bootstrap: &str) -> bool {
     if classify_token(token, gateway, bootstrap).is_some() {
         return true;
     }
-    peer_from_token(app, token).await.is_some()
+    accepted_peer_from_token(app, token).await.is_some()
 }
 
 /// Resolve a presented token to a registered peer name via its per-peer
-/// caller token (constant-time compare). None = not a peer token.
+/// caller token (constant-time compare across all peers). None = not a peer token.
 async fn peer_from_token(app: &AppState, token: &str) -> Option<String> {
     let inner = app.inner.read().await;
+    let mut matched = None;
     for p in &inner.peers {
         if let Some(ct) = &p.caller_token {
             if crate::auth::ct_eq(ct, token) {
-                return Some(p.name.clone());
+                matched = Some(p.name.clone());
             }
         }
     }
-    None
+    matched
+}
+
+/// Resolve a presented token to an accepted peer name via its per-peer
+/// caller token (constant-time compare across all peers).
+pub async fn accepted_peer_from_token(app: &AppState, token: &str) -> Option<String> {
+    let inner = app.inner.read().await;
+    let mut matched = None;
+    for p in &inner.peers {
+        if let Some(ct) = &p.caller_token {
+            if crate::auth::ct_eq(ct, token) && p.state == PeerState::Accepted {
+                matched = Some(p.name.clone());
+            }
+        }
+    }
+    matched
 }
 
 /// Who a presented token resolves to.
@@ -412,15 +481,33 @@ async fn caller_display(
     header: Option<&str>,
     channel_fallback: bool,
 ) -> String {
-    // Highest confidence: a per-peer caller token identifies the peer exactly.
-    if let Some(name) = peer_from_token(app, token).await {
+    // Highest confidence: an accepted peer's per-peer caller token identifies it exactly.
+    if let Some(name) = accepted_peer_from_token(app, token).await {
         return name;
     }
-    match header
-        .map(str::trim)
-        .filter(|h| !h.is_empty() && h.len() <= 64)
-    {
-        Some(name) => name.to_string(),
+    let valid_header = header.map(str::trim).filter(|h| {
+        !h.is_empty()
+            && h.len() <= 64
+            && h.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            && !h.eq_ignore_ascii_case("gateway")
+            && !h.eq_ignore_ascii_case("bootstrap")
+            && !h.eq_ignore_ascii_case("system")
+    });
+    match valid_header {
+        Some(h) => {
+            let spoofed = {
+                let inner = app.inner.read().await;
+                inner.peers.iter().any(|p| p.name.eq_ignore_ascii_case(h))
+            };
+            if spoofed {
+                let mut s = format!("unverified-{h}");
+                s.truncate(64);
+                s
+            } else {
+                h.to_string()
+            }
+        }
         // Channel-delivered calls from unattributed callers keep the
         // `channel-` marker so they stay visible in the comm log.
         None if channel_fallback => format!("channel-{}", caller_label(token, gateway, bootstrap)),
@@ -612,6 +699,11 @@ pub(crate) async fn deliver(
         Some(b) => crate::state::audit_extract_response(b),
         None => (None, None, None),
     };
+    let context_id = audit.context_id.or_else(|| {
+        resp_bytes
+            .as_deref()
+            .and_then(crate::state::audit_extract_response_context)
+    });
     app.log_route(crate::state::RouteEntry {
         ts: now(),
         src: src.clone(),
@@ -626,7 +718,7 @@ pub(crate) async fn deliver(
         resp_preview,
         task_state,
         task_id,
-        context_id: audit.context_id,
+        context_id,
     })
     .await;
     record_chat_roundtrip(
@@ -643,6 +735,56 @@ pub(crate) async fn deliver(
     Delivered {
         resp,
         body: resp_bytes,
+    }
+}
+
+const OUTBOUND_SKIP: [&str; 14] = [
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailers",
+    "transfer-encoding",
+    "upgrade",
+    "host",
+    "content-length",
+    "cookie",
+    "authorization",
+    "x-gateway-token",
+    "x-gateway-caller",
+];
+
+const INBOUND_SKIP: [&str; 11] = [
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailers",
+    "transfer-encoding",
+    "upgrade",
+    "content-length",
+    "set-cookie",
+    "www-authenticate",
+];
+
+fn connection_tokens(headers: &HeaderMap) -> Vec<String> {
+    headers
+        .get_all(axum::http::header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(','))
+        .map(|t| t.trim().to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
+async fn mark_unhealthy(app: &AppState, name: &str, msg: &str) {
+    let mut inner = app.inner.write().await;
+    if let Some(p) = inner.peers.iter_mut().find(|p| p.name == name) {
+        p.healthy = Some(false);
+        p.last_error = Some(msg.to_string());
     }
 }
 
@@ -668,6 +810,17 @@ async fn direct_exchange(
         path,
         query.map(|q| format!("?{q}")).unwrap_or_default()
     );
+    let allow_loopback = app
+        .allow_loopback_urls
+        .load(std::sync::atomic::Ordering::Relaxed);
+    if let Err(msg) = check_egress_url(&target, allow_loopback).await {
+        mark_unhealthy(app, name, &format!("egress blocked: {msg}")).await;
+        return (
+            502,
+            err(StatusCode::BAD_GATEWAY, &format!("egress blocked: {msg}")),
+            None,
+        );
+    }
     let mut req = app
         .http
         .request(
@@ -678,18 +831,10 @@ async fn direct_exchange(
     if let Some(ut) = upstream_token {
         req = req.bearer_auth(ut);
     }
-    const SKIP: [&str; 7] = [
-        "connection",
-        "keep-alive",
-        "transfer-encoding",
-        "upgrade",
-        "authorization",
-        "x-gateway-token",
-        "x-gateway-caller",
-    ];
+    let conn_tokens = connection_tokens(headers);
     for (k, v) in headers.iter() {
         let lower = k.as_str().to_lowercase();
-        if SKIP.contains(&lower.as_str()) || lower == "host" || lower == "content-length" {
+        if OUTBOUND_SKIP.contains(&lower.as_str()) || conn_tokens.contains(&lower) {
             continue;
         }
         if let Ok(vs) = v.to_str() {
@@ -701,27 +846,126 @@ async fn direct_exchange(
     }
 
     match req.send().await {
-        Ok(upstream) => {
+        Ok(mut upstream) => {
             let status = upstream.status();
+            let is_sse = upstream
+                .headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|ct| {
+                    ct.trim_start()
+                        .to_ascii_lowercase()
+                        .starts_with("text/event-stream")
+                });
             let mut resp_headers = axum::http::HeaderMap::new();
+            let resp_conn_tokens = connection_tokens(upstream.headers());
             for (k, v) in upstream.headers().iter() {
                 let lower = k.as_str().to_lowercase();
-                if lower == "transfer-encoding"
-                    || lower == "content-length"
-                    || lower == "connection"
-                    || lower == "set-cookie"
-                    || lower == "www-authenticate"
-                {
+                if INBOUND_SKIP.contains(&lower.as_str()) || resp_conn_tokens.contains(&lower) {
                     continue;
                 }
                 if let (Ok(hn), Ok(Ok(hv))) = (
                     axum::http::HeaderName::from_bytes(lower.as_bytes()),
                     v.to_str().map(axum::http::HeaderValue::from_str),
                 ) {
-                    resp_headers.insert(hn, hv);
+                    resp_headers.append(hn, hv);
                 }
             }
-            let bytes = upstream.bytes().await.unwrap_or_default();
+            if is_sse {
+                let ts = now();
+                {
+                    let mut inner = app.inner.write().await;
+                    if let Some(p) = inner.peers.iter_mut().find(|p| p.name == name) {
+                        p.healthy = Some(true);
+                        p.last_seen = Some(ts);
+                        p.last_ip = Some(client_ip.to_string());
+                        p.last_error = None;
+                    }
+                }
+                const MAX_SSE_BYTES: usize = 16 * 1024 * 1024;
+                let mut upstream_stream = upstream.bytes_stream();
+                let stream = async_stream::stream! {
+                    use futures_util::StreamExt as _;
+                    let mut total: usize = 0;
+                    loop {
+                        match tokio::time::timeout(PROXY_TIMEOUT, upstream_stream.next()).await {
+                            Ok(Some(Ok(chunk))) => {
+                                total = total.saturating_add(chunk.len());
+                                if total > MAX_SSE_BYTES {
+                                    yield Err(std::io::Error::other(
+                                        "upstream SSE stream exceeds 16 MiB cap",
+                                    ));
+                                    break;
+                                }
+                                yield Ok::<Bytes, std::io::Error>(chunk);
+                            }
+                            Ok(Some(Err(e))) => {
+                                yield Err(std::io::Error::other(e));
+                                break;
+                            }
+                            Ok(None) => break,
+                            Err(_) => {
+                                yield Err(std::io::Error::other(
+                                    "upstream SSE stream idle timeout",
+                                ));
+                                break;
+                            }
+                        }
+                    }
+                };
+                let code = StatusCode::from_u16(status.as_u16()).unwrap();
+                return (
+                    status.as_u16(),
+                    (code, resp_headers, axum::body::Body::from_stream(stream)).into_response(),
+                    None,
+                );
+            }
+            if upstream
+                .content_length()
+                .is_some_and(|n| n > MAX_PROXY_BYTES as u64)
+            {
+                mark_unhealthy(app, name, "proxy: upstream response exceeds 4 MiB cap").await;
+                return (
+                    502,
+                    err(
+                        StatusCode::BAD_GATEWAY,
+                        "upstream response exceeds 4 MiB cap",
+                    ),
+                    None,
+                );
+            }
+            let mut buf = Vec::new();
+            loop {
+                match upstream.chunk().await {
+                    Ok(Some(chunk)) => {
+                        if buf.len() + chunk.len() > MAX_PROXY_BYTES {
+                            mark_unhealthy(app, name, "proxy: upstream response exceeds 4 MiB cap")
+                                .await;
+                            return (
+                                502,
+                                err(
+                                    StatusCode::BAD_GATEWAY,
+                                    "upstream response exceeds 4 MiB cap",
+                                ),
+                                None,
+                            );
+                        }
+                        buf.extend_from_slice(&chunk);
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        mark_unhealthy(app, name, &format!("proxy: {e}")).await;
+                        return (
+                            502,
+                            err(
+                                StatusCode::BAD_GATEWAY,
+                                &format!("upstream read error: {e}"),
+                            ),
+                            None,
+                        );
+                    }
+                }
+            }
             // Mark healthy + last_seen + last_ip on any successful exchange.
             let mut inner = app.inner.write().await;
             if let Some(p) = inner.peers.iter_mut().find(|p| p.name == name) {
@@ -736,17 +980,12 @@ async fn direct_exchange(
             let code = StatusCode::from_u16(status.as_u16()).unwrap();
             (
                 status.as_u16(),
-                (code, resp_headers, bytes.clone()).into_response(),
-                Some(bytes.to_vec()),
+                (code, resp_headers, buf.clone()).into_response(),
+                Some(buf),
             )
         }
         Err(e) => {
-            let mut inner = app.inner.write().await;
-            if let Some(p) = inner.peers.iter_mut().find(|p| p.name == name) {
-                p.healthy = Some(false);
-                p.last_error = Some(format!("proxy: {e}"));
-            }
-            drop(inner);
+            mark_unhealthy(app, name, &format!("proxy: {e}")).await;
             (
                 502,
                 err(
@@ -773,19 +1012,11 @@ async fn channel_exchange(
     body: Bytes,
 ) -> (u16, Response, Option<Vec<u8>>) {
     use base64::Engine as _;
-    const SKIP: [&str; 7] = [
-        "connection",
-        "keep-alive",
-        "transfer-encoding",
-        "upgrade",
-        "authorization",
-        "x-gateway-token",
-        "x-gateway-caller",
-    ];
+    let conn_tokens = connection_tokens(headers);
     let mut fwd = std::collections::HashMap::new();
     for (k, v) in headers.iter() {
         let lower = k.as_str().to_lowercase();
-        if SKIP.contains(&lower.as_str()) || lower == "host" || lower == "content-length" {
+        if OUTBOUND_SKIP.contains(&lower.as_str()) || conn_tokens.contains(&lower) {
             continue;
         }
         if let Ok(vs) = v.to_str() {
@@ -806,9 +1037,28 @@ async fn channel_exchange(
         headers: fwd,
         body_b64: base64::engine::general_purpose::STANDARD.encode(&body),
     };
-    if let Some(rx) = app.channels.deliver(name, head) {
+    struct PendingGuard<'a> {
+        channels: &'a crate::channel::Channels,
+        id: u64,
+        armed: bool,
+    }
+    impl Drop for PendingGuard<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                self.channels.cancel_pending(self.id);
+            }
+        }
+    }
+
+    if let Some((id, rx)) = app.channels.deliver(name, head) {
+        let mut guard = PendingGuard {
+            channels: &app.channels,
+            id,
+            armed: true,
+        };
         match tokio::time::timeout(PROXY_TIMEOUT, rx).await {
             Ok(Ok(resp)) => {
+                guard.armed = false;
                 let status = resp.status;
                 let (r, b) = decode_channel_resp(resp);
                 (status, r, Some(b))
@@ -915,16 +1165,35 @@ pub async fn proxy(
     let Some(token) = extract_token(&headers) else {
         return unauthorized();
     };
+    // Built-in switchboard agent: talk to the gateway itself.
+    if name == "gateway" {
+        match resolve_caller(&app, &token).await {
+            None => return unauthorized(),
+            Some(Caller::Peer(caller_name)) => {
+                let state = {
+                    let inner = app.inner.read().await;
+                    inner
+                        .peers
+                        .iter()
+                        .find(|p| p.name == caller_name)
+                        .map(|p| p.state)
+                };
+                if state == Some(PeerState::Revoked) {
+                    return forbidden();
+                }
+                return crate::chat::gateway_agent(State(app), headers, body).await;
+            }
+            Some(Caller::Shared(_)) => {
+                return crate::chat::gateway_agent(State(app), headers, body).await;
+            }
+        }
+    }
     let (gateway, bootstrap) = {
         let inner = app.inner.read().await;
         (inner.gateway_token.clone(), inner.bootstrap_token.clone())
     };
     if !authorized_token(&app, &token, &gateway, &bootstrap).await {
         return unauthorized();
-    }
-    // Built-in switchboard agent: talk to the gateway itself.
-    if name == "gateway" {
-        return crate::chat::gateway_agent(State(app), headers, body).await;
     }
     if body.len() > MAX_PROXY_BYTES {
         return err(StatusCode::PAYLOAD_TOO_LARGE, "body too large");
@@ -970,33 +1239,118 @@ fn decode_channel_resp(resp: crate::channel::RespEnvelope) -> (Response, Vec<u8>
         }
     };
     // RFC 9110 hop-by-hop + auth-challenge headers never reach the caller.
-    const RESPONSE_SKIP: [&str; 8] = [
-        "connection",
-        "keep-alive",
-        "proxy-authenticate",
-        "proxy-authorization",
-        "te",
-        "trailers",
-        "transfer-encoding",
-        "upgrade",
-    ];
+    let conn_tokens: Vec<String> = resp
+        .headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("connection"))
+        .flat_map(|(_, v)| v.split(','))
+        .map(|t| t.trim().to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
     let mut headers = axum::http::HeaderMap::new();
     for (k, v) in &resp.headers {
         let lower = k.to_lowercase();
-        if RESPONSE_SKIP.contains(&lower.as_str())
-            || lower == "content-length"
-            || lower == "set-cookie"
-            || lower == "www-authenticate"
-        {
+        if INBOUND_SKIP.contains(&lower.as_str()) || conn_tokens.contains(&lower) {
             continue;
         }
         if let (Ok(hn), Ok(hv)) = (
             axum::http::HeaderName::from_bytes(lower.as_bytes()),
             axum::http::HeaderValue::from_str(v),
         ) {
-            headers.insert(hn, hv);
+            headers.append(hn, hv);
         }
     }
     let status = StatusCode::from_u16(resp.status).unwrap_or(StatusCode::BAD_GATEWAY);
     ((status, headers, bytes.clone()).into_response(), bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn caller_token_requires_accepted_and_caller_header_cannot_spoof() {
+        let dir = std::env::temp_dir().join(format!("agw-peers-unit-{}", gen_token()));
+        let app = std::sync::Arc::new(crate::state::App::load(dir.clone()).await.unwrap());
+        let (gw, boot) = {
+            let mut inner = app.inner.write().await;
+            inner.peers.push(Peer {
+                name: "Alice".into(),
+                kind: PeerKind::Agent,
+                url: "http://10.0.0.5:9000/".into(),
+                card: serde_json::Value::Null,
+                state: PeerState::Pending,
+                fingerprint: "fp".into(),
+                upstream_token: None,
+                caller_token: Some("agw_alice_tok".into()),
+                registered_at: 1,
+                last_seen: None,
+                last_ip: None,
+                reg_ip: None,
+                healthy: None,
+                last_error: None,
+                auto_accepted: false,
+                last_probe_ts: None,
+                last_ok_ts: None,
+            });
+            (inner.gateway_token.clone(), inner.bootstrap_token.clone())
+        };
+
+        // Pending caller_token resolves via resolve_caller, NOT authorized_token
+        assert!(resolve_caller(&app, "agw_alice_tok").await.is_some());
+        assert!(!authorized_token(&app, "agw_alice_tok", &gw, &boot).await);
+
+        // Shared-token X-Gateway-Caller cannot spoof registered peer or reserved names
+        assert_eq!(
+            caller_display(&app, &gw, &gw, &boot, Some("alice"), false).await,
+            "unverified-alice"
+        );
+        assert!(
+            caller_display(&app, &gw, &gw, &boot, Some("gateway"), false)
+                .await
+                .starts_with("client-")
+        );
+        assert!(
+            caller_display(&app, &gw, &gw, &boot, Some("bad|name"), false)
+                .await
+                .starts_with("client-")
+        );
+        assert_eq!(
+            caller_display(&app, &gw, &gw, &boot, Some("external-bot"), false).await,
+            "external-bot"
+        );
+
+        // Accepted peer caller_token authorizes & resolves display name
+        app.inner.write().await.peers[0].state = PeerState::Accepted;
+        assert!(authorized_token(&app, "agw_alice_tok", &gw, &boot).await);
+        assert_eq!(
+            caller_display(&app, "agw_alice_tok", &gw, &boot, Some("ignored"), false).await,
+            "Alice"
+        );
+
+        // URL-change demotion policy
+        {
+            let inner = app.inner.read().await;
+            let p = &inner.peers[0];
+            assert!(!should_demote_on_url_change(
+                &app,
+                p,
+                "http://10.0.0.6:9000/"
+            ));
+            assert!(should_demote_on_url_change(
+                &app,
+                p,
+                "http://127.0.0.1:9000/"
+            ));
+            app.reapprove_on_url_change
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            assert!(should_demote_on_url_change(
+                &app,
+                p,
+                "http://10.0.0.6:9000/"
+            ));
+        }
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

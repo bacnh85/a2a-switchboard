@@ -72,7 +72,14 @@ function deliver(type: SseEvent["type"], raw: string) {
   }
   const set = handlers.get(type);
   if (!set) return;
-  const ev = { type, ...(data as object) } as SseEvent;
+  let ev: SseEvent;
+  if (type === "route") {
+    ev = { type: "route", entry: data as import("./types").RouteEntry };
+  } else if (type === "chat") {
+    ev = { type: "chat", message: data as import("./types").ChatMessage };
+  } else {
+    ev = { type, ...(data as object) } as SseEvent;
+  }
   for (const h of set) h(ev);
 }
 

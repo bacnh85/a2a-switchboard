@@ -32,6 +32,19 @@ async fn main() -> anyhow::Result<()> {
     // Runtime knobs from config (issue #5).
     *state::ROUTING_LOG_MAX_BYTES.write().unwrap() = cfg.routing_log_max_mb * 1024 * 1024;
     *state::PREVIEW_ENABLED.write().unwrap() = cfg.audit_previews;
+    app.allow_loopback_urls.store(
+        cfg.allow_loopback_urls,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    app.reapprove_on_url_change.store(
+        cfg.reapprove_on_url_change,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    app.metrics_require_auth.store(
+        cfg.metrics_require_auth,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    *app.trusted_proxies.write().unwrap() = cfg.trusted_proxies.clone();
 
     if cfg.cookie_secure {
         tracing::info!("session cookies marked Secure (TLS front assumed)");
@@ -58,6 +71,38 @@ async fn main() -> anyhow::Result<()> {
         listener,
         a2a_switchboard::router(app).into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
+    .with_graceful_shutdown(shutdown_signal())
     .await?;
     Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        if let Err(e) = tokio::signal::ctrl_c().await {
+            tracing::error!("failed to install Ctrl+C handler: {e}");
+            std::future::pending::<()>().await;
+        }
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(e) => {
+                tracing::error!("failed to install SIGTERM handler: {e}");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+    tracing::info!("shutdown signal received, draining connections");
 }

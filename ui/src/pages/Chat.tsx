@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
-import { useLocation } from "wouter-preact";
+import { Link, useLocation, useSearch } from "wouter-preact";
 import { apiGet, apiPost } from "../lib/api";
 import { onSse } from "../lib/sse";
 import { identityIdx } from "../lib/format";
@@ -71,7 +71,8 @@ function otherParty(conv: string, me: string): string {
 }
 
 export function Chat() {
-  const [wloc] = useLocation();
+  const [, navigate] = useLocation();
+  const search = useSearch();
   const [state, setState] = useState<ChatState | null>(null);
   const [error, setError] = useState("");
   const [as, setAs] = useState("");
@@ -91,6 +92,7 @@ export function Chat() {
   const stickBottom = useRef(true);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const typingSentAt = useRef(0);
+  const resolvedConvRef = useRef<string | null>(null);
   const activeRef = useRef("");
   activeRef.current = active;
   const asRef = useRef("");
@@ -101,7 +103,7 @@ export function Chat() {
       .then((s) => {
         setState(s);
         setError("");
-        if (!as && s.humans.length > 0) setAs(s.humans[0]);
+        setAs((cur) => (cur && s.humans.includes(cur) ? cur : (s.humans[0] ?? "")));
       })
       .catch((e) => setError(e instanceof Error ? e.message : String(e)));
 
@@ -118,22 +120,30 @@ export function Chat() {
 
   // resolve ?conv=dm:<name> or ?conv=room:<id> once an identity is known
   useEffect(() => {
-    if (!state || active) return;
-    const u = new URLSearchParams(location.search);
+    const u = new URLSearchParams(search);
     const want = u.get("conv");
-    if (!want) return;
+    if (!want) {
+      resolvedConvRef.current = null;
+      return;
+    }
+    if (!state || want === resolvedConvRef.current) return;
     let target = want;
     if (want.startsWith("dm:")) {
-      const me = as || state.humans[0];
-      if (!me) return;
-      const other = want.slice(3);
-      target = other === "gateway" ? dmConv(me, "gateway") : dmConv(me, other);
+      if (want.includes("|")) {
+        target = want;
+      } else {
+        const me = as || state.humans[0];
+        if (!me) return;
+        const other = want.slice(3);
+        target = dmConv(me, other);
+      }
     }
     if (target) {
+      resolvedConvRef.current = want;
       setActive(target);
       setThreadOpen(true);
     }
-  }, [state, wloc, as, active]);
+  }, [state, search, as]);
 
   const loadMessages = (conv: string) => {
     setMessages([]);
@@ -235,9 +245,11 @@ export function Chat() {
     try {
       const res = await apiPost<{ messages: ChatMessage[] }>("/api/chat/send", { conv: active, as, text });
       setPending((p) => p.filter((x) => x.id !== optimistic.id));
-      const ids = new Set(messages.map((m) => m.id));
-      const extra = (res.messages ?? []).filter((m) => !ids.has(m.id));
-      if (extra.length > 0) setMessages((ms) => [...ms, ...extra]);
+      setMessages((ms) => {
+        const ids = new Set(ms.map((m) => m.id));
+        const extra = (res.messages ?? []).filter((m) => !ids.has(m.id));
+        return extra.length > 0 ? [...ms, ...extra] : ms;
+      });
       setWaitingAgent(false);
       loadState();
     } catch (e) {
@@ -279,7 +291,7 @@ export function Chat() {
     <div>
       {noIdentity && (
         <div class="sec-banner" style="border-radius:var(--r-md);margin-bottom:12px">
-          No human operator identity exists yet — create one in <a href="/settings">Settings → Human operators</a> to send messages.
+          No human operator identity exists yet — create one in <Link href="/settings">Settings → Human operators</Link> to send messages.
         </div>
       )}
       <div class={`chat${threadOpen ? " thread-open" : ""}`}>
@@ -303,7 +315,7 @@ export function Chat() {
           <div class="chat-list-scroll">
             {sidebar.length === 0 && (
               <div style="padding:18px;color:var(--muted);font-size:0.84rem">
-                No conversations yet. Create an operator identity in <a href="/settings">Settings</a>, then message a peer or the gateway agent.
+                No conversations yet. Create an operator identity in <Link href="/settings">Settings</Link>, then message a peer or the gateway agent.
               </div>
             )}
             {sidebar.map((c) => {
@@ -318,6 +330,7 @@ export function Chat() {
                     setFilter("");
                     setThreadOpen(true);
                     stickBottom.current = true;
+                    if (search) navigate("/chat", { replace: true });
                   }}
                 >
                   <span class="avatar" style={`background:var(--c${identityIdx(c.title)}-bg);color:var(--c${identityIdx(c.title)})`}>
@@ -415,7 +428,13 @@ export function Chat() {
                 onInput={onInput}
                 slashActive={active === dmConv(as || "§", "gateway")}
                 as={as}
-                setAs={setAs}
+                setAs={(nextAs) => {
+                  if (active.startsWith("dm:")) {
+                    const other = otherParty(active, as);
+                    setActive(other && other !== nextAs ? dmConv(nextAs, other) : "");
+                  }
+                  setAs(nextAs);
+                }}
                 humans={state.humans.map((h) => ({ name: h }))}
               />
             </>

@@ -2,6 +2,84 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.9.0] - 2026-12-18
+
+### Security
+
+- **Accepted-only `caller_token` & channel teardown**: `Pending` and `Revoked`
+  peer caller tokens no longer grant `/peer/*` proxying, `/.well-known/agent.json`
+  directory enumeration, or `/metrics` scraping (`Revoked` peers also get `403`
+  on `/peer/gateway/`). Revoking, rejecting, deleting, or deregistering a peer
+  immediately tears down active reverse channels (`drop_all`) and removes the
+  peer from room rosters.
+- **SSRF egress hardening**: added `validate_peer_url`, `is_forbidden_ip`, and
+  connect-time DNS-rebinding checks (`check_egress_url`), rejecting embedded URL
+  credentials/fragments, cloud metadata hostnames/IPs (`169.254.0.0/16`,
+  `100.100.100.200`, `fd00:ec2::254`, `fe80::/10`, `0.0.0.0/8`, multicast, and
+  broadcast — while keeping Tailscale CGNAT `100.64.0.0/10` allowed), and
+  loopback when `AGW_ALLOW_LOOPBACK_URLS=false` or resolved via DNS. Manually
+  accepted non-loopback peers switching to a loopback URL via `PATCH /register`
+  or re-registration are demoted back to `pending` (and `AGW_REAPPROVE_ON_URL_CHANGE`
+  enforces re-approval on any URL change).
+- **Reverse-proxy `/metrics` & `ClientIp`**: `/metrics` automatically requires an
+  accepted token or admin session whenever `X-Forwarded-*` / `Forwarded` headers
+  or a non-local `Host` header is present (or via `AGW_METRICS_REQUIRE_AUTH=true`).
+  `AGW_TRUSTED_PROXIES` enables safe right-to-left `X-Forwarded-For` parsing in
+  `ClientIp`.
+- **Header stripping, response caps & anti-spoofing**: stripped `Cookie`
+  (`agw_session`) and dynamic `Connection`-listed hop-by-hop headers on outbound
+  and inbound proxy/channel traffic; enforced a 4 MiB streaming response cap on
+  buffered HTTP proxy calls; restricted `X-Gateway-Caller` to `[A-Za-z0-9._-]`
+  and prefixed collisions with registered names as `unverified-<name>`; capped
+  Prometheus metrics cardinality at 4,096 keys.
+- **Persistence, sessions, CSRF & CSP**: serialized `App::persist` and log
+  rotations; created `state.json.tmp`, `routing.jsonl`, and `chat.jsonl` with
+  `0600` permissions at open time (`sync_all` before rename); capped passwords at
+  256 bytes and offloaded Argon2id to `spawn_blocking` outside `RwLock` guards;
+  capped active sessions at 256 and invalidated all other sessions on password
+  change; tightened `Origin` / `Sec-Fetch-Site` CSRF validation (including
+  logout); removed inline `<script>` from the SPA and added
+  `Content-Security-Policy` (`script-src 'self'`), `X-Frame-Options: DENY`,
+  `X-Content-Type-Options: nosniff`, and `Referrer-Policy: no-referrer`.
+
+### Added
+
+- **A2A SSE streaming passthrough**: direct-proxied `Content-Type: text/event-stream`
+  responses stream chunks unbuffered (16 MiB cap, 600s idle timeout).
+- **`/healthz` & graceful shutdown**: unauthenticated `GET /healthz` returning
+  `{"ok": true}` (wired into `docker-compose.yml`) and `SIGINT`/`SIGTERM`
+  graceful shutdown.
+- **Token rotation**: `POST /api/settings/gateway/regenerate` and
+  `POST /api/settings/humans/{name}/rotate` endpoints with Settings UI controls.
+- **Probing, rotated logs & pagination**: concurrent `upstream_token`-authenticated
+  health probing with `/.well-known/agent.json` fallback, fault-tolerant rotated
+  `.1` NDJSON log readback, lossless `cursor` (`<ts>:<skip>`) pagination on
+  `/api/logs`, and inline admission actions plus probe diagnostics (`last_error`,
+  `last_ok_ts`) on Peer Detail.
+
+### Fixed
+
+- **Console SPA live SSE (`sse.ts`)**: unwrapped `route` and `chat` event
+  payloads so live topology animations, `/logs` live prepends, `/chat` live
+  bubbles/unreads, dashboard counters/feed, and notification bell refreshes work
+  without throwing.
+- **Task Inbox & A2A v1.0 interop**: fixed `humans: string[]` typing mismatch in
+  `Tasks.tsx` so operator replies work, extracted v1.0 wrapped
+  `/result/task/status/state` and `contextId`, observed `tasks/cancel`/`tasks/get`
+  across restarts, scoped fallback keys as `rpc:{dst}:{id}`, and synced open task
+  drawers on refresh.
+- **Reverse-channel reconnect race**: `Channels::bind` fails replaced in-flight
+  requests (`502`), `CleanupStream` checks `drop_if_secret` so stale drops cannot
+  remove a newer channel, `PendingGuard` cleans up timed-out/cancelled pending
+  entries, and `channel_open` updates peer health before binding.
+- **4 MiB payload limit**: configured `DefaultBodyLimit` on `/peer/*` (4 MiB +
+  64 KiB) and `/channel/response/{id}` (6 MiB) so the 4 MiB limit works
+  end-to-end.
+- **UI & Markdown polish**: fixed Peer Detail Raw JSON viewer, Chat `?conv=dm:a|b`
+  deep-links and `Send as` DM sync, `wouter-preact` client navigation (including
+  `/logs/full`), `404` on missing `/assets/*`, Markdown `#hashtag`/`####` infinite
+  loop and paragraph-to-list breaks, and Vitest execution of `*.test.tsx`.
+
 ## [0.8.1] - 2026-09-16
 
 ### Fixed

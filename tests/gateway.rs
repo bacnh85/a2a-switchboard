@@ -637,10 +637,10 @@ async fn channel_oversized_response_rejected() {
     let env: serde_json::Value = env.expect("envelope");
     let id = env["id"].as_u64().unwrap();
     let secret = env["chan_secret"].as_str().unwrap().to_string();
-    // 5MB base64 → rejected BEFORE decode.
+    // > MAX_B64 (5_592_409) within 6 MiB DefaultBodyLimit → rejected by channel_response.
     let resp = serde_json::json!({
         "id": id, "status": 200, "headers": {},
-        "body_b64": "A".repeat(5_500_000),
+        "body_b64": "A".repeat(5_700_000),
         "chan_secret": secret,
     });
     let r = router
@@ -2330,11 +2330,27 @@ async fn rolling_window_rate_limiter() {
 
 // ---- /metrics (token-gated Prometheus text format) ----
 
-/// Restores the process-wide LOCALHOST static on drop. cargo test runs
-/// test fns on parallel threads sharing this static (the suite is run
-/// single-threaded in CI for SSE timing, but must not depend on that), and
-/// an assert failing mid-test must not leave it flipped for other tests.
-struct LocalhostGuard;
+/// Serializes tests that read or mutate the process-wide `LOCALHOST` static,
+/// restoring `true` before releasing the lock on drop.
+static LOCALHOST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct LocalhostGuard {
+    _lock: tokio::sync::MutexGuard<'static, ()>,
+}
+
+impl LocalhostGuard {
+    async fn set_false() -> Self {
+        let lock = LOCALHOST_LOCK.lock().await;
+        a2a_switchboard::admin::LOCALHOST.store(false, std::sync::atomic::Ordering::Relaxed);
+        Self { _lock: lock }
+    }
+
+    async fn lock_true() -> Self {
+        let lock = LOCALHOST_LOCK.lock().await;
+        Self { _lock: lock }
+    }
+}
+
 impl Drop for LocalhostGuard {
     fn drop(&mut self) {
         a2a_switchboard::admin::LOCALHOST.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -2345,8 +2361,7 @@ impl Drop for LocalhostGuard {
 async fn metrics_requires_token_off_localhost() {
     let (router, _app, gw, boot) = test_app().await;
     // Simulate a non-loopback bind so the token gate engages.
-    a2a_switchboard::admin::LOCALHOST.store(false, std::sync::atomic::Ordering::Relaxed);
-    let _guard = LocalhostGuard;
+    let _guard = LocalhostGuard::set_false().await;
 
     // no token → 401
     let r = router
@@ -2431,8 +2446,7 @@ async fn metrics_counts_proxied_calls_and_accepts_caller_token() {
         drop(inner);
 
         // proxied call WITH the peer caller token (advisor: must be accepted)
-        a2a_switchboard::admin::LOCALHOST.store(false, std::sync::atomic::Ordering::Relaxed);
-        let _guard = LocalhostGuard;
+        let _guard = LocalhostGuard::set_false().await;
         let r = router
             .clone()
             .oneshot(req("GET", "/metrics", Some(&ct), None))
@@ -4700,4 +4714,1048 @@ async fn api_settings_exposes_tokens_and_humans() {
         .unwrap();
     let v = body_json(r).await;
     assert_eq!(v["humans"].as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn revoked_and_pending_caller_token_blocked() {
+    use futures_util::StreamExt;
+    use std::sync::atomic::Ordering;
+
+    let (router, app, gw, boot) = test_app().await;
+    app.metrics_require_auth.store(true, Ordering::Relaxed);
+
+    // Register another accepted peer as a proxy target.
+    let r = router
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/register",
+            Some(&boot),
+            Some(r#"{"name":"other","url":"http://127.0.0.1:1/"}"#),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+
+    // 1. Register a pending peer with gateway token.
+    let r = router
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/register",
+            Some(&gw),
+            Some(r#"{"name":"pendingpeer","url":"http://127.0.0.1:1/"}"#),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+    let v = body_json(r).await;
+    assert_eq!(v["state"], "pending");
+    let ct = v["caller_token"].as_str().unwrap().to_string();
+
+    // Pending caller_token -> 401 on /peer/{other}, empty peers on directory, 403 on /metrics.
+    let r = router
+        .clone()
+        .oneshot(req("POST", "/peer/other/", Some(&ct), Some("{}")))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+
+    let r = router
+        .clone()
+        .oneshot(req("GET", "/.well-known/agent.json", Some(&ct), None))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let card = body_json(r).await;
+    assert_eq!(card["peers"].as_array().unwrap().len(), 0);
+
+    let r = router
+        .clone()
+        .oneshot(req("GET", "/metrics", Some(&ct), None))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+
+    // 2. Accept it -> caller_token works on directory & /metrics, and can open /channel.
+    let r = router
+        .clone()
+        .oneshot(req("POST", "/api/peers/pendingpeer/accept", None, None))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+
+    let r = router
+        .clone()
+        .oneshot(req("GET", "/.well-known/agent.json", Some(&ct), None))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let card = body_json(r).await;
+    assert!(!card["peers"].as_array().unwrap().is_empty());
+
+    let r = router
+        .clone()
+        .oneshot(req("GET", "/metrics", Some(&ct), None))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+
+    let sse = router
+        .clone()
+        .oneshot(req("GET", "/channel?name=pendingpeer", Some(&ct), None))
+        .await
+        .unwrap();
+    assert_eq!(sse.status(), StatusCode::OK);
+    let mut stream = sse.into_body().into_data_stream();
+    let hello = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+        .await
+        .expect("hello event timed out")
+        .expect("stream closed before hello")
+        .unwrap();
+    assert!(String::from_utf8_lossy(&hello).contains("event: hello"));
+    assert!(app.channels.has("pendingpeer"));
+
+    // 3. Revoke it -> caller_token gets 401 on /peer/{other}, 403 on /peer/gateway/,
+    // empty peers on directory, 403 on /metrics, and the open channel closes immediately.
+    let r = router
+        .clone()
+        .oneshot(req("POST", "/api/peers/pendingpeer/revoke", None, None))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+
+    let r = router
+        .clone()
+        .oneshot(req("POST", "/peer/other/", Some(&ct), Some("{}")))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+
+    let r = router
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/peer/gateway/",
+            Some(&ct),
+            Some(r#"{"jsonrpc":"2.0","id":1,"method":"message/send","params":{"message":{"role":"user","parts":[{"kind":"text","text":"/peers"}]}}}"#),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+
+    let r = router
+        .clone()
+        .oneshot(req("GET", "/.well-known/agent.json", Some(&ct), None))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let card = body_json(r).await;
+    assert_eq!(card["peers"].as_array().unwrap().len(), 0);
+
+    let r = router
+        .clone()
+        .oneshot(req("GET", "/metrics", Some(&ct), None))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+
+    let closed = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+        .await
+        .expect("revoked channel stream did not close immediately");
+    assert!(closed.is_none(), "expected channel stream EOF after revoke");
+    assert!(!app.channels.has("pendingpeer"));
+}
+
+#[tokio::test]
+async fn ssrf_urls_blocked_and_loopback_switch_requires_reapproval() {
+    use std::sync::atomic::Ordering;
+
+    let (router, app, gw, _boot) = test_app().await;
+
+    for (idx, bad_url) in [
+        "http://169.254.169.254/",
+        "http://0.0.0.0/",
+        "http://[fe80::1]/",
+        "http://[fd00:ec2::254]/",
+        "http://metadata.google.internal/",
+        "http://user:pass@example.com/",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let body = format!(r#"{{"name":"ssrf-{idx}","url":"{bad_url}"}}"#);
+        let r = router
+            .clone()
+            .oneshot(req("POST", "/register", Some(&gw), Some(&body)))
+            .await
+            .unwrap();
+        assert_eq!(
+            r.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "expected 422 for {bad_url}"
+        );
+    }
+
+    // Disabling loopback rejects 127.0.0.1 with 422 on isolated test_app().
+    app.allow_loopback_urls.store(false, Ordering::Relaxed);
+    let r = router
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/register",
+            Some(&gw),
+            Some(r#"{"name":"loopblocked","url":"http://127.0.0.1:9900/"}"#),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    app.allow_loopback_urls.store(true, Ordering::Relaxed);
+
+    // Register non-loopback peer, accept it, then PATCH to loopback -> demoted to pending.
+    let r = router
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/register",
+            Some(&gw),
+            Some(r#"{"name":"switchpeer","url":"http://10.0.0.5:9900/"}"#),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+    let ct = body_json(r).await["caller_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let r = router
+        .clone()
+        .oneshot(req("POST", "/api/peers/switchpeer/accept", None, None))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+
+    let r = router
+        .clone()
+        .oneshot(req(
+            "PATCH",
+            "/register",
+            Some(&ct),
+            Some(r#"{"name":"switchpeer","url":"http://127.0.0.1:9999/"}"#),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v = body_json(r).await;
+    assert_eq!(v["state"], "pending");
+
+    // Cannot proxy while pending after loopback URL switch.
+    let r = router
+        .clone()
+        .oneshot(req("POST", "/peer/switchpeer/", Some(&gw), Some("{}")))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+
+    // Re-accepting allows proxy routing again (502 unreachable, not 403).
+    let r = router
+        .clone()
+        .oneshot(req("POST", "/api/peers/switchpeer/accept", None, None))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+
+    let r = router
+        .clone()
+        .oneshot(req("POST", "/peer/switchpeer/", Some(&gw), Some("{}")))
+        .await
+        .unwrap();
+    assert_ne!(r.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn metrics_gated_behind_reverse_proxy_headers_and_healthz() {
+    let _guard = LocalhostGuard::lock_true().await;
+    let (router, app, gw, boot) = test_app().await;
+    assert!(a2a_switchboard::admin::is_localhost());
+
+    // Register an accepted peer so we have a valid accepted caller_token.
+    let r = router
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/register",
+            Some(&boot),
+            Some(r#"{"name":"scraper","url":"http://127.0.0.1:1/"}"#),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+    let ct = body_json(r).await["caller_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Set admin password and log in to get a session cookie.
+    app.set_admin_password(None, "adminpass123").await.unwrap();
+    let r = router
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/api/login",
+            None,
+            Some(r#"{"password":"adminpass123"}"#),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let cookie = cookie_of(&r).unwrap();
+
+    // /healthz stays unauthenticated 200 {"ok":true} even with an admin password set.
+    let r = router
+        .clone()
+        .oneshot(req("GET", "/healthz", None, None))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(body_json(r).await, serde_json::json!({"ok": true}));
+
+    // With LOCALHOST=true, X-Forwarded-For or non-local Host forces auth on /metrics.
+    let r = router
+        .clone()
+        .oneshot(req("GET", "/metrics", None, None).with_header("x-forwarded-for", "203.0.113.10"))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+
+    let r = router
+        .clone()
+        .oneshot(req("GET", "/metrics", None, None).with_header("host", "switchboard.example.com"))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+
+    // Gateway, bootstrap, accepted caller token, and valid session cookie all succeed (200).
+    for token in [&gw, &boot, &ct] {
+        let r = router
+            .clone()
+            .oneshot(
+                req("GET", "/metrics", Some(token), None)
+                    .with_header("x-forwarded-for", "203.0.113.10"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+
+        let r = router
+            .clone()
+            .oneshot(
+                req("GET", "/metrics", Some(token), None)
+                    .with_header("host", "switchboard.example.com"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+    }
+
+    let r = router
+        .clone()
+        .oneshot(
+            req("GET", "/metrics", None, None)
+                .with_header("cookie", &cookie)
+                .with_header("x-forwarded-for", "203.0.113.10"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn proxy_strips_cookie_and_supports_3mb_payload_while_capping_upstream() {
+    use futures_util::StreamExt;
+
+    let cookies_seen: Arc<std::sync::Mutex<Vec<Option<String>>>> = Default::default();
+    let cookies_srv = cookies_seen.clone();
+    let fake = axum::Router::new()
+        .route(
+            "/",
+            axum::routing::post(
+                move |headers: axum::http::HeaderMap, body: axum::body::Bytes| {
+                    let cookies_srv = cookies_srv.clone();
+                    async move {
+                        let c = headers
+                            .get(axum::http::header::COOKIE)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        cookies_srv.lock().unwrap().push(c);
+                        axum::Json(serde_json::json!({"len": body.len()}))
+                    }
+                },
+            ),
+        )
+        .route(
+            "/huge",
+            axum::routing::any(|| async { vec![b'x'; 5 * 1024 * 1024] }),
+        )
+        .layer(axum::extract::DefaultBodyLimit::disable());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, fake).await.unwrap() });
+
+    let (router, _app, _gw, boot) = test_app().await;
+    let r = router
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/register",
+            Some(&boot),
+            Some(&format!(r#"{{"name":"fake","url":"http://{addr}/"}}"#)),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+    let ct = body_json(r).await["caller_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Direct proxy: 3 MiB JSON body + Cookie header stripped.
+    let target_len = 3 * 1024 * 1024;
+    let overhead = br#"{"pad":""}"#.len();
+    let pad = "a".repeat(target_len - overhead);
+    let payload = format!(r#"{{"pad":"{pad}"}}"#);
+    assert_eq!(payload.len(), target_len);
+
+    let r = router
+        .clone()
+        .oneshot(
+            req("POST", "/peer/fake/", Some(&boot), Some(&payload))
+                .with_header("cookie", "agw_session=secret-cookie"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v = body_json(r).await;
+    assert_eq!(v["len"], target_len as u64);
+    {
+        let recorded = cookies_seen.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0], None, "upstream must not receive Cookie");
+    }
+
+    // Upstream > 4 MiB response capped -> 502 Bad Gateway.
+    let r = router
+        .clone()
+        .oneshot(req("GET", "/peer/fake/huge", Some(&boot), None))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_GATEWAY);
+
+    // Channel mode: Cookie stripped from Envelope.headers.
+    let sse = router
+        .clone()
+        .oneshot(req("GET", "/channel?name=fake", Some(&ct), None))
+        .await
+        .unwrap();
+    assert_eq!(sse.status(), StatusCode::OK);
+    let mut stream = sse.into_body().into_data_stream();
+
+    let router2 = router.clone();
+    let boot2 = boot.clone();
+    let _call = tokio::spawn(async move {
+        router2
+            .oneshot(
+                req("POST", "/peer/fake/", Some(&boot2), Some(r#"{"ok":1}"#))
+                    .with_header("cookie", "agw_session=secret-cookie"),
+            )
+            .await
+            .unwrap()
+    });
+
+    let mut env: Option<serde_json::Value> = None;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline && env.is_none() {
+        if let Ok(Some(Ok(chunk))) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), stream.next()).await
+        {
+            let text = String::from_utf8_lossy(&chunk);
+            if text.contains("event: request") {
+                let data = text.split("data: ").nth(1).unwrap_or_default().trim();
+                env = serde_json::from_str(data).ok();
+            }
+        }
+    }
+    let env = env.expect("channel request envelope not received");
+    let hdrs = env["headers"].as_object().unwrap();
+    assert!(
+        !hdrs.keys().any(|k| k.eq_ignore_ascii_case("cookie")),
+        "channel envelope must strip Cookie: {hdrs:?}"
+    );
+}
+
+#[tokio::test]
+async fn caller_header_spoofing_and_pipe_guarded() {
+    let (addr, _recvd) = spawn_task_peer(serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "result": {"ok": true}
+    }))
+    .await;
+    let (router, app, _gw, boot) = test_app().await;
+
+    // Create human operator alice.
+    let r = router
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/api/settings/humans",
+            None,
+            Some(r#"{"name":"alice"}"#),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+
+    // Register auto-accepted peer fake.
+    let r = router
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/register",
+            Some(&boot),
+            Some(&format!(r#"{{"name":"fake","url":"http://{addr}/"}}"#)),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+
+    // Spoofed X-Gateway-Caller: alice with boot token -> recorded as unverified-alice.
+    let r = router
+        .clone()
+        .oneshot(
+            req(
+                "POST",
+                "/peer/fake/",
+                Some(&boot),
+                Some(r#"{"jsonrpc":"2.0","id":1}"#),
+            )
+            .with_header("x-gateway-caller", "alice"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+
+    let log = app.recent_log(10).await;
+    assert_eq!(log[0].src, "unverified-alice");
+
+    // Invalid character '|' in X-Gateway-Caller -> ignored, falls back to "bootstrap".
+    let r = router
+        .clone()
+        .oneshot(
+            req(
+                "POST",
+                "/peer/fake/",
+                Some(&boot),
+                Some(r#"{"jsonrpc":"2.0","id":2}"#),
+            )
+            .with_header("x-gateway-caller", "bad|name"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+
+    let log = app.recent_log(10).await;
+    assert_eq!(log[0].src, "bootstrap");
+}
+
+#[tokio::test]
+async fn password_change_revokes_other_sessions_and_token_rotation_works() {
+    let (router, app, old_gw, _boot) = test_app().await;
+    app.set_admin_password(None, "initialpass123")
+        .await
+        .unwrap();
+
+    // Log in as session A and session B.
+    let r = router
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/api/login",
+            None,
+            Some(r#"{"password":"initialpass123"}"#),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let session_a = cookie_of(&r).unwrap();
+
+    let r = router
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/api/login",
+            None,
+            Some(r#"{"password":"initialpass123"}"#),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let session_b = cookie_of(&r).unwrap();
+
+    // Change password using session A -> fresh session C, session B revoked.
+    let r = router
+        .clone()
+        .oneshot(
+            req(
+                "POST",
+                "/api/settings/password",
+                None,
+                Some(r#"{"current":"initialpass123","new":"newpassword456","confirm":"newpassword456"}"#),
+            )
+            .with_header("cookie", &session_a)
+            .with_header("origin", "http://127.0.0.1:9920")
+            .with_header("host", "127.0.0.1:9920"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let session_c = cookie_of(&r).expect("fresh agw_session cookie expected");
+    assert!(session_c.starts_with("agw_session="));
+    assert_ne!(session_c, session_a);
+    assert_ne!(session_c, session_b);
+
+    let r = router
+        .clone()
+        .oneshot(req("GET", "/api/summary", None, None).with_header("cookie", &session_b))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+
+    let r = router
+        .clone()
+        .oneshot(req("GET", "/api/summary", None, None).with_header("cookie", &session_c))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+
+    // Security headers on GET / and 404 on missing asset.
+    let r = router
+        .clone()
+        .oneshot(req("GET", "/", None, None).with_header("cookie", &session_c))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert!(r.headers().contains_key("content-security-policy"));
+    assert_eq!(r.headers().get("x-frame-options").unwrap(), "DENY");
+    assert_eq!(
+        r.headers().get("x-content-type-options").unwrap(),
+        "nosniff"
+    );
+    assert_eq!(r.headers().get("referrer-policy").unwrap(), "no-referrer");
+
+    let r = router
+        .clone()
+        .oneshot(req("GET", "/assets/does-not-exist.js", None, None))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+
+    // Regenerate gateway_token -> old invalidated, new works.
+    let r = router
+        .clone()
+        .oneshot(
+            req("POST", "/api/settings/gateway/regenerate", None, None)
+                .with_header("cookie", &session_c),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let new_gw = body_json(r).await["token"].as_str().unwrap().to_string();
+    assert_ne!(new_gw, old_gw);
+
+    let r = router
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/register",
+            Some(&old_gw),
+            Some(r#"{"name":"gwcheck","url":"http://127.0.0.1:1/"}"#),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+
+    let r = router
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/register",
+            Some(&new_gw),
+            Some(r#"{"name":"gwcheck","url":"http://127.0.0.1:1/"}"#),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+
+    // Create human alice and rotate her token -> old invalidated, new works.
+    let r = router
+        .clone()
+        .oneshot(
+            req(
+                "POST",
+                "/api/settings/humans",
+                None,
+                Some(r#"{"name":"alice"}"#),
+            )
+            .with_header("cookie", &session_c),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let old_alice = body_json(r).await["token"].as_str().unwrap().to_string();
+
+    let r = router
+        .clone()
+        .oneshot(
+            req("POST", "/api/settings/humans/alice/rotate", None, None)
+                .with_header("cookie", &session_c),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let new_alice = body_json(r).await["token"].as_str().unwrap().to_string();
+    assert_ne!(new_alice, old_alice);
+
+    let gw_msg = r#"{"jsonrpc":"2.0","id":1,"method":"message/send","params":{"message":{"role":"user","parts":[{"kind":"text","text":"/whoami"}]}}}"#;
+    let r = router
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/peer/gateway/",
+            Some(&old_alice),
+            Some(gw_msg),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+
+    let r = router
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/peer/gateway/",
+            Some(&new_alice),
+            Some(gw_msg),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn channel_reconnect_old_cleanup_preserves_new_channel() {
+    use base64::Engine as _;
+    use futures_util::StreamExt;
+
+    let (router, app, _gw, boot) = test_app().await;
+    let r = router
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/register",
+            Some(&boot),
+            Some(r#"{"name":"reconn","url":"http://127.0.0.1:1/"}"#),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+    let ct = body_json(r).await["caller_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Open channel 1 and read hello.
+    let sse1 = router
+        .clone()
+        .oneshot(req("GET", "/channel?name=reconn", Some(&ct), None))
+        .await
+        .unwrap();
+    assert_eq!(sse1.status(), StatusCode::OK);
+    let mut stream1 = sse1.into_body().into_data_stream();
+    let hello1 = tokio::time::timeout(std::time::Duration::from_secs(2), stream1.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&hello1).contains("event: hello"));
+
+    // Start an in-flight request so it becomes pending on channel 1.
+    let router1 = router.clone();
+    let boot1 = boot.clone();
+    let call1 = tokio::spawn(async move {
+        router1
+            .oneshot(req(
+                "POST",
+                "/peer/reconn/",
+                Some(&boot1),
+                Some(r#"{"n":1}"#),
+            ))
+            .await
+            .unwrap()
+    });
+    let req1 = tokio::time::timeout(std::time::Duration::from_secs(2), stream1.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&req1).contains("event: request"));
+
+    // Open channel 2 for the same peer -> channel 1 caller immediately gets 502.
+    let sse2 = router
+        .clone()
+        .oneshot(req("GET", "/channel?name=reconn", Some(&ct), None))
+        .await
+        .unwrap();
+    assert_eq!(sse2.status(), StatusCode::OK);
+    let mut stream2 = sse2.into_body().into_data_stream();
+    let hello2 = tokio::time::timeout(std::time::Duration::from_secs(2), stream2.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&hello2).contains("event: hello"));
+
+    let res1 = tokio::time::timeout(std::time::Duration::from_secs(2), call1)
+        .await
+        .expect("channel 1 caller should fail immediately")
+        .unwrap();
+    assert_eq!(res1.status(), StatusCode::BAD_GATEWAY);
+
+    // Drop old stream1; CleanupStream must NOT remove channel 2.
+    drop(stream1);
+    tokio::task::yield_now().await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(app.channels.has("reconn"));
+
+    // Channel 2 successfully routes a new POST /peer/reconn/ to 200 OK.
+    let router2 = router.clone();
+    let boot2 = boot.clone();
+    let call2 = tokio::spawn(async move {
+        router2
+            .oneshot(req(
+                "POST",
+                "/peer/reconn/",
+                Some(&boot2),
+                Some(r#"{"n":2}"#),
+            ))
+            .await
+            .unwrap()
+    });
+
+    let mut env2: Option<serde_json::Value> = None;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline && env2.is_none() {
+        if let Ok(Some(Ok(chunk))) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), stream2.next()).await
+        {
+            let text = String::from_utf8_lossy(&chunk);
+            if text.contains("event: request") {
+                let data = text.split("data: ").nth(1).unwrap_or_default().trim();
+                env2 = serde_json::from_str(data).ok();
+            }
+        }
+    }
+    let env2 = env2.expect("channel 2 request envelope not received");
+    let id2 = env2["id"].as_u64().unwrap();
+    let secret2 = env2["chan_secret"].as_str().unwrap();
+
+    let resp_json = serde_json::json!({
+        "id": id2,
+        "status": 200,
+        "headers": {"content-type": "application/json"},
+        "body_b64": base64::engine::general_purpose::STANDARD.encode(r#"{"ok":true}"#),
+        "chan_secret": secret2,
+    });
+    let r = router
+        .clone()
+        .oneshot(req(
+            "POST",
+            &format!("/channel/response/{id2}?name=reconn"),
+            Some(&ct),
+            Some(&resp_json.to_string()),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+
+    let res2 = tokio::time::timeout(std::time::Duration::from_secs(2), call2)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(res2.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a2a_v1_0_wrapped_task_state_and_cancel_survive_derive() {
+    let fake = axum::Router::new().route(
+        "/",
+        axum::routing::post(|body: axum::body::Bytes| async move {
+            let s = String::from_utf8_lossy(&body);
+            if s.contains("tasks/cancel") {
+                axum::Json(serde_json::json!({
+                    "jsonrpc": "2.0", "id": 2,
+                    "result": {"task": {"id": "t-v1", "kind": "task", "contextId": "ctx-v1",
+                                        "status": {"state": "TASK_STATE_CANCELED"}}}
+                }))
+            } else {
+                axum::Json(serde_json::json!({
+                    "jsonrpc": "2.0", "id": 1,
+                    "result": {"task": {"id": "t-v1", "kind": "task", "contextId": "ctx-v1",
+                                        "status": {"state": "TASK_STATE_INPUT_REQUIRED"}}}
+                }))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, fake).await.unwrap() });
+
+    let (router, app, _gw, boot) = test_app().await;
+    let r = router
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/register",
+            Some(&boot),
+            Some(&format!(r#"{{"name":"fake","url":"http://{addr}/"}}"#)),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+
+    let r = router
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/peer/fake/",
+            Some(&boot),
+            Some(r#"{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"kind":"message","messageId":"m1","contextId":"ctx-v1","parts":[{"kind":"text","text":"need input"}]}}}"#),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+
+    let r = router
+        .clone()
+        .oneshot(req("GET", "/api/tasks", None, None))
+        .await
+        .unwrap();
+    let v = body_json(r).await;
+    assert_eq!(v["tasks"][0]["id"], "t-v1");
+    assert_eq!(v["tasks"][0]["state"], "input-required");
+    assert_eq!(v["tasks"][0]["context_id"], "ctx-v1");
+
+    let r = router
+        .clone()
+        .oneshot(req("POST", "/api/tasks/t-v1/cancel", None, None))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v = body_json(r).await;
+    assert_eq!(v["task"]["state"], "canceled");
+
+    let rederived = a2a_switchboard::tasks::Tasks::derive(
+        &a2a_switchboard::admin::read_routing_log(&app.data_dir),
+    );
+    let task = rederived
+        .get("t-v1")
+        .await
+        .expect("t-v1 missing after derive");
+    assert_eq!(task.state, "canceled");
+}
+
+#[tokio::test]
+async fn sse_streaming_passthrough() {
+    use futures_util::StreamExt;
+
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let notify_srv = notify.clone();
+    let fake = axum::Router::new().route(
+        "/",
+        axum::routing::post(move || {
+            let notify_srv = notify_srv.clone();
+            async move {
+                let stream = async_stream::stream! {
+                    yield Ok::<axum::body::Bytes, std::convert::Infallible>(
+                        axum::body::Bytes::from_static(b"data: hello\n\n"),
+                    );
+                    notify_srv.notified().await;
+                    yield Ok::<axum::body::Bytes, std::convert::Infallible>(
+                        axum::body::Bytes::from_static(b"data: world\n\n"),
+                    );
+                };
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                    axum::body::Body::from_stream(stream),
+                )
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, fake).await.unwrap() });
+
+    let (router, _app, _gw, boot) = test_app().await;
+    let r = router
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/register",
+            Some(&boot),
+            Some(&format!(r#"{{"name":"fake","url":"http://{addr}/"}}"#)),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+
+    let r = router
+        .clone()
+        .oneshot(req(
+            "POST",
+            "/peer/fake/",
+            Some(&boot),
+            Some(r#"{"jsonrpc":"2.0","id":1,"method":"message/stream","params":{}}"#),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let ct = r
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(ct.starts_with("text/event-stream"), "got {ct}");
+
+    let mut stream = r.into_body().into_data_stream();
+    let mut acc = String::new();
+    while !acc.contains("data: hello\n\n") {
+        let chunk = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+            .await
+            .expect("chunk 1 timed out (upstream SSE buffered?)")
+            .expect("stream ended before chunk 1")
+            .unwrap();
+        acc.push_str(&String::from_utf8_lossy(&chunk));
+    }
+
+    // Release chunk 2 only AFTER chunk 1 has been received.
+    notify.notify_one();
+
+    while let Some(chunk) = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+        .await
+        .expect("chunk 2 timed out")
+    {
+        let chunk = chunk.unwrap();
+        acc.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    assert!(acc.contains("data: world\n\n"), "missing chunk 2: {acc}");
 }

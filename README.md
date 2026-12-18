@@ -28,12 +28,15 @@ tokens, a directory, live routing logs, and a live topology view in one binary.
 - **Token exchange** — peers authenticate with the gateway; the gateway
   authenticates to each peer with their registered `upstream_token`.
 - **Proxy routing** — any A2A JSON-RPC call via `/peer/{name}/...`, deny-by-
-  default egress (only accepted peers' pinned URLs, no redirects).
+  default egress (only accepted peers' pinned URLs, no redirects), with zero-
+  buffering A2A SSE streaming passthrough (`text/event-stream`).
 - **Reverse channels** — firewalled/NAT'd peers hold an outbound SSE connection;
   the switchboard delivers requests down it and receives responses back. All
   connections are peer-initiated — one open inbound port is enough.
 - **Directory as Agent Card** — `/.well-known/agent.json` (alias
   `agent-card.json`) lists accepted peers, auth-aware.
+- **Health & metrics** — unauthenticated `GET /healthz` liveness probe
+  (`{"ok":true}`) for container healthchecks, plus Prometheus `GET /metrics`.
 - **Admin console** — a live single-page console (dark + light theme):
   dashboard with **routing topology** (zoom/pan, animated packets, inline
   approve), traffic charts with sparklines (1h/6h/24h), a **task inbox** that
@@ -50,10 +53,12 @@ tokens, a directory, live routing logs, and a live topology view in one binary.
   replaced with `[redacted]`) to `routing.jsonl`; inspectable in the UI
   (click-to-expand rows) and exportable as JSONL. Redaction is a heuristic,
   not a security boundary.
-- **Password protection** — optional admin password, set in Settings (initial
-  set requires a localhost connection). Auth is off until a password is set;
-  then all admin pages/APIs require a 12h session cookie. Peer/token endpoints
-  are unaffected.
+- **Password protection & token rotation** — an initial admin password is
+  generated at first run and printed once to logs; admin pages and `/api/*`
+  are gated from boot with a 12h session cookie (`GET /healthz` and
+  peer/token endpoints stay unaffected). Change the password in Settings
+  (invalidates all other active sessions), and rotate gateway, bootstrap, or
+  human operator tokens in Settings.
 - **Human peers & messenger** — create operator identities (name + token) in
   Settings; chat Telegram-style in the web UI (`/chat`): DMs with any peer,
   rooms with roster notifications, emoji picker, per-node colors, live SSE

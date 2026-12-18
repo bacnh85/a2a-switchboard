@@ -1,8 +1,12 @@
 # agent-gateway configuration (copy to config.toml)
 [server]
-bind = "127.0.0.1:9920"   # widen ONLY behind a TLS terminator; admin UI is unauthenticated
+bind = "127.0.0.1:9920"   # widen ONLY behind a TLS terminator so bearer tokens stay encrypted
 data_dir = "data"
 heartbeat_sec = 30        # peer health probe interval
-# routing_log_max_mb = 64  # routing.jsonl size cap before rotation (0 disables the file log)
-# audit_previews = true    # false → drop redacted param previews from the audit log
-# cookie_secure = false    # true when a TLS terminator fronts the gateway
+# routing_log_max_mb = 64        # routing.jsonl size cap before rotation (0 disables the file log)
+# audit_previews = true          # false → drop redacted param previews from the audit log
+# cookie_secure = false          # true when a TLS terminator fronts the gateway
+# allow_loopback_urls = true     # defaults to true when bound to localhost, false otherwise
+# reapprove_on_url_change = false # true → demote accepted peers to pending on any URL change
+# trusted_proxies = []           # reverse-proxy IPs whose X-Forwarded-For header is trusted
+# metrics_require_auth = false   # true → always require auth on /metrics even on localhost

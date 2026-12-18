@@ -435,6 +435,7 @@ pub fn audit_extract_response(body: &[u8]) -> (Option<String>, Option<String>, O
         let result = v.get("result");
         let task_state = result
             .and_then(|r| r.get("status"))
+            .or_else(|| v.pointer("/result/task/status"))
             .and_then(|s| s.get("state"))
             .and_then(|s| s.as_str())
             .map(cap64);
@@ -472,6 +473,16 @@ pub fn audit_extract_response(body: &[u8]) -> (Option<String>, Option<String>, O
         preview.push('…');
     }
     (task_state, task_id, Some(preview))
+}
+
+/// Extract A2A `contextId` from a JSON-RPC response body (`/result/contextId`
+/// or v1.0 wrapped `/result/task/contextId`), capped to 128 chars.
+pub fn audit_extract_response_context(body: &[u8]) -> Option<String> {
+    let v = serde_json::from_slice::<serde_json::Value>(body).ok()?;
+    v.pointer("/result/contextId")
+        .or_else(|| v.pointer("/result/task/contextId"))
+        .and_then(|c| c.as_str())
+        .map(|s| s.chars().take(128).collect())
 }
 
 #[derive(Default)]
@@ -590,6 +601,21 @@ pub struct App {
     pub metrics: Mutex<HashMap<String, u64>>,
     /// Process start (unix secs) for the uptime gauge.
     pub started_at: i64,
+    /// Whether loopback URLs (`localhost`, `127.0.0.0/8`, `::1`) are allowed
+    /// as peer endpoints (default `true` in `App::load`; set from config in `main.rs`).
+    pub allow_loopback_urls: std::sync::atomic::AtomicBool,
+    /// Demote manually-accepted peers back to `Pending` on URL change.
+    pub reapprove_on_url_change: std::sync::atomic::AtomicBool,
+    /// Always require auth on `/metrics`, even when bound to localhost.
+    pub metrics_require_auth: std::sync::atomic::AtomicBool,
+    /// Reverse-proxy IPs whose `X-Forwarded-For` header is trusted by `ClientIp`.
+    pub trusted_proxies: std::sync::RwLock<Vec<std::net::IpAddr>>,
+    /// Serializes `App::persist` across concurrent callers.
+    pub persist_lock: tokio::sync::Mutex<()>,
+    /// Serializes appends/rotations on `routing.jsonl`.
+    pub routing_log_lock: Mutex<()>,
+    /// Serializes appends/rotations on `chat.jsonl`.
+    pub chat_log_lock: Mutex<()>,
 }
 
 /// routing.jsonl size cap before rotation (bytes). 0 disables the file log.
@@ -624,6 +650,61 @@ fn restrict_perms(path: &std::path::Path) {
     }
     #[cfg(not(unix))]
     let _ = path;
+}
+
+/// Write `data` atomically to `dst` via `tmp`, creating `tmp` with mode `0600`
+/// on unix, syncing before rename, and tightening permissions on existing files.
+fn write_private_atomic(
+    tmp: &std::path::Path,
+    dst: &std::path::Path,
+    data: &[u8],
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(tmp)?;
+    restrict_perms(tmp);
+    f.write_all(data)?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(tmp, dst)?;
+    restrict_perms(dst);
+    Ok(())
+}
+
+/// Append `line` to `path` with mode `0600` on unix, rotating `path` to
+/// `rotated` when adding `line` would exceed `cap`.
+fn append_private_rotated(
+    path: &std::path::Path,
+    rotated: &std::path::Path,
+    cap: u64,
+    line: &str,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    if cap == 0 {
+        return Ok(());
+    }
+    if let Ok(meta) = std::fs::metadata(path) {
+        if meta.len() + line.len() as u64 > cap {
+            let _ = std::fs::rename(path, rotated);
+        }
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path)?;
+    restrict_perms(path);
+    f.write_all(line.as_bytes())?;
+    Ok(())
 }
 
 pub type AppState = Arc<App>;
@@ -753,6 +834,13 @@ impl App {
             sessions: Mutex::new(HashMap::new()),
             metrics: Mutex::new(HashMap::new()),
             started_at: now(),
+            allow_loopback_urls: std::sync::atomic::AtomicBool::new(true),
+            reapprove_on_url_change: std::sync::atomic::AtomicBool::new(false),
+            metrics_require_auth: std::sync::atomic::AtomicBool::new(false),
+            trusted_proxies: std::sync::RwLock::new(Vec::new()),
+            persist_lock: tokio::sync::Mutex::new(()),
+            routing_log_lock: Mutex::new(()),
+            chat_log_lock: Mutex::new(()),
         };
         // Tighten an existing state.json/routing.jsonl left world-readable by
         // an older build (issue #5).
@@ -769,26 +857,32 @@ impl App {
     /// The tmp file is created 0600 — state.json carries every token in
     /// cleartext and must never be world-readable (issue #5).
     pub async fn persist(&self) {
-        let inner = self.inner.read().await;
-        let p = Persisted {
-            gateway_token: inner.gateway_token.clone(),
-            bootstrap_token: inner.bootstrap_token.clone(),
-            peers: inner.peers.clone(),
-            rooms: inner.rooms.clone(),
-            admin: inner.admin.clone(),
+        let _g = self.persist_lock.lock().await;
+        let p = {
+            let inner = self.inner.read().await;
+            Persisted {
+                gateway_token: inner.gateway_token.clone(),
+                bootstrap_token: inner.bootstrap_token.clone(),
+                peers: inner.peers.clone(),
+                rooms: inner.rooms.clone(),
+                admin: inner.admin.clone(),
+            }
         };
-        drop(inner);
-        if let Ok(json) = serde_json::to_string_pretty(&p) {
-            let tmp = self.data_dir.join("state.json.tmp");
-            let dst = self.data_dir.join("state.json");
-            let mut ok = std::fs::write(&tmp, json).is_ok();
-            if ok {
-                restrict_perms(&tmp);
-                ok = std::fs::rename(&tmp, &dst).is_ok();
+        match serde_json::to_string_pretty(&p) {
+            Ok(json) => {
+                let tmp = self.data_dir.join("state.json.tmp");
+                let dst = self.data_dir.join("state.json");
+                match tokio::task::spawn_blocking(move || {
+                    write_private_atomic(&tmp, &dst, json.as_bytes())
+                })
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => tracing::error!(error = %e, "failed to persist state.json"),
+                    Err(e) => tracing::error!(error = %e, "persist task panicked"),
+                }
             }
-            if ok {
-                restrict_perms(&dst);
-            }
+            Err(e) => tracing::error!(error = %e, "failed to serialize state.json"),
         }
     }
 
@@ -797,25 +891,16 @@ impl App {
     /// appending. `max_bytes == 0` disables the file log entirely (ring + SSE
     /// still work; admin audit pages show only the in-memory ring).
     fn append_routing_log(&self, line: &str) {
-        use std::io::Write;
-        let path = self.data_dir.join("routing.jsonl");
         let cap = *ROUTING_LOG_MAX_BYTES.read().unwrap();
         if cap == 0 {
             return;
         }
-        if let Ok(meta) = std::fs::metadata(&path) {
-            if meta.len() + line.len() as u64 > cap {
-                let _ = std::fs::rename(&path, self.data_dir.join("routing.jsonl.1"));
-            }
+        let _g = self.routing_log_lock.lock().unwrap();
+        let path = self.data_dir.join("routing.jsonl");
+        let rotated = self.data_dir.join("routing.jsonl.1");
+        if let Err(e) = append_private_rotated(&path, &rotated, cap, line) {
+            tracing::error!(error = %e, "failed to append routing.jsonl");
         }
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-        {
-            let _ = f.write_all(line.as_bytes());
-        }
-        restrict_perms(&path);
     }
 
     pub async fn log_route(&self, e: RouteEntry) {
@@ -826,8 +911,17 @@ impl App {
             e.resp_preview = None;
         }
         // Prometheus counter — key order matches the /metrics label set.
+        // Strictly cap cardinality at 4096 keys (4095 distinct + 1 overflow bucket).
         let key = format!("{}\t{}\t{}\t{}", e.src, e.dst, e.method, e.status);
-        *self.metrics.lock().unwrap().entry(key).or_insert(0) += 1;
+        {
+            let mut m = self.metrics.lock().unwrap();
+            let key = if m.len() >= 4095 && !m.contains_key(&key) {
+                "_other\t_other\tOTHER\t0".to_string()
+            } else {
+                key
+            };
+            *m.entry(key).or_insert(0) += 1;
+        }
         if let Ok(mut json) = serde_json::to_string(&e) {
             json.push('\n');
             self.append_routing_log(&json);
@@ -874,25 +968,16 @@ impl App {
 
     /// Size-capped append to chat.jsonl, rotation like routing.jsonl.
     fn append_chat_log(&self, line: &str) {
-        use std::io::Write;
-        let path = self.data_dir.join("chat.jsonl");
         let cap = *CHAT_LOG_MAX_BYTES.read().unwrap();
         if cap == 0 {
             return;
         }
-        if let Ok(meta) = std::fs::metadata(&path) {
-            if meta.len() + line.len() as u64 > cap {
-                let _ = std::fs::rename(&path, self.data_dir.join("chat.jsonl.1"));
-            }
+        let _g = self.chat_log_lock.lock().unwrap();
+        let path = self.data_dir.join("chat.jsonl");
+        let rotated = self.data_dir.join("chat.jsonl.1");
+        if let Err(e) = append_private_rotated(&path, &rotated, cap, line) {
+            tracing::error!(error = %e, "failed to append chat.jsonl");
         }
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-        {
-            let _ = f.write_all(line.as_bytes());
-        }
-        restrict_perms(&path);
     }
 
     pub fn emit_peers(&self, kind: &str, name: &str) {
@@ -910,6 +995,13 @@ impl App {
     pub async fn regenerate_bootstrap(&self) -> String {
         let t = gen_token();
         self.inner.write().await.bootstrap_token = t.clone();
+        self.persist().await;
+        t
+    }
+
+    pub async fn regenerate_gateway(&self) -> String {
+        let t = gen_token();
+        self.inner.write().await.gateway_token = t.clone();
         self.persist().await;
         t
     }
@@ -932,18 +1024,42 @@ impl App {
         current: Option<&str>,
         new: &str,
     ) -> Result<(), &'static str> {
+        if new.len() < 8 {
+            return Err("new password must be at least 8 characters");
+        }
+        if new.len() > 256 {
+            return Err("password must be at most 256 bytes");
+        }
+        let existing = {
+            let inner = self.inner.read().await;
+            inner.admin.clone()
+        };
+        if let Some(cred) = existing {
+            let cur = current.ok_or("current password required")?.to_string();
+            if cur.len() > 256 {
+                return Err("current password is incorrect");
+            }
+            let ok = tokio::task::spawn_blocking(move || cred.verify(&cur))
+                .await
+                .unwrap_or(false);
+            if !ok {
+                return Err("current password is incorrect");
+            }
+        }
+        let new_owned = new.to_string();
+        let hashed = tokio::task::spawn_blocking(move || AdminCred::hash_pw(&new_owned))
+            .await
+            .map_err(|_| "password hashing failed")?;
         {
             let mut inner = self.inner.write().await;
-            if let Some(cred) = &inner.admin {
-                let cur = current.ok_or("current password required")?;
-                if !cred.verify(cur) {
-                    return Err("current password is incorrect");
-                }
+            let had_existing = inner.admin.is_some();
+            if had_existing && current.is_none() {
+                return Err("current password required");
             }
-            if new.len() < 8 {
-                return Err("new password must be at least 8 characters");
+            inner.admin = Some(hashed);
+            if had_existing {
+                self.sessions.lock().unwrap().clear();
             }
-            inner.admin = Some(AdminCred::hash_pw(new));
         }
         self.persist().await;
         Ok(())
@@ -953,27 +1069,38 @@ impl App {
     /// credential is the legacy sha256 format and the password is correct,
     /// it is transparently re-hashed with argon2id.
     pub async fn verify_admin_password(&self, pw: &str) -> bool {
-        let mut upgrade_salt = None;
-        let ok = {
+        if pw.len() > 256 {
+            return false;
+        }
+        let cred = {
             let inner = self.inner.read().await;
-            match &inner.admin {
-                Some(c) => {
-                    let ok = c.verify(pw);
-                    if ok && c.is_legacy() {
-                        upgrade_salt = Some(c.hash.clone()); // any marker; upgrade below
-                    }
-                    ok
-                }
-                None => false,
-            }
+            inner.admin.clone()
         };
-        if ok && upgrade_salt.is_some() {
-            // Re-hash with argon2id on first successful login.
-            let mut inner = self.inner.write().await;
-            if let Some(_c) = &inner.admin {
-                inner.admin = Some(AdminCred::hash_pw(pw));
-                drop(inner);
-                self.persist().await;
+        let Some(cred) = cred else {
+            return false;
+        };
+        let was_legacy = cred.is_legacy();
+        let pw_owned = pw.to_string();
+        let ok = tokio::task::spawn_blocking(move || cred.verify(&pw_owned))
+            .await
+            .unwrap_or(false);
+        if ok && was_legacy {
+            let pw_owned = pw.to_string();
+            if let Ok(upgraded) =
+                tokio::task::spawn_blocking(move || AdminCred::hash_pw(&pw_owned)).await
+            {
+                let updated = {
+                    let mut inner = self.inner.write().await;
+                    if inner.admin.as_ref().is_some_and(|c| c.is_legacy()) {
+                        inner.admin = Some(upgraded);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if updated {
+                    self.persist().await;
+                }
             }
         }
         ok
@@ -985,9 +1112,16 @@ impl App {
 
     pub fn create_session(&self) -> String {
         let t = gen_token();
+        let ts = now();
         let mut s = self.sessions.lock().unwrap();
-        s.retain(|_, exp| *exp > now());
-        s.insert(t.clone(), now() + SESSION_TTL);
+        s.retain(|_, exp| *exp > ts);
+        while s.len() >= 256 {
+            let Some(oldest) = s.iter().min_by_key(|(_, exp)| *exp).map(|(k, _)| k.clone()) else {
+                break;
+            };
+            s.remove(&oldest);
+        }
+        s.insert(t.clone(), ts + SESSION_TTL);
         t
     }
 
@@ -1002,19 +1136,71 @@ impl App {
     }
 }
 
+/// Max per-line size when reading NDJSON logs (512 KiB).
+const MAX_NDJSON_LINE: usize = 512 * 1024;
+
+/// Stream-read `<filename>.1` (if it exists) followed by `<filename>` as
+/// newline-delimited JSON records (oldest first). Corrupt/non-UTF-8 or
+/// oversized lines are skipped without stopping subsequent records.
+pub(crate) fn read_ndjson_rotated<T: serde::de::DeserializeOwned>(
+    data_dir: &std::path::Path,
+    filename: &str,
+) -> Vec<T> {
+    use std::io::{BufRead as _, Read as _};
+    let mut out = Vec::new();
+    let mut buf = Vec::new();
+    for suffix in [".1", ""] {
+        let path = data_dir.join(format!("{filename}{suffix}"));
+        let Ok(file) = std::fs::File::open(&path) else {
+            continue;
+        };
+        let mut reader = std::io::BufReader::new(file);
+        loop {
+            buf.clear();
+            let Ok(n) = (&mut reader)
+                .take(MAX_NDJSON_LINE as u64)
+                .read_until(b'\n', &mut buf)
+            else {
+                break;
+            };
+            if n == 0 {
+                break;
+            }
+            if buf.len() >= MAX_NDJSON_LINE && !buf.ends_with(b"\n") {
+                // Drain remainder of oversized line up to next '\n' (or EOF) and skip it.
+                loop {
+                    match reader.fill_buf() {
+                        Ok([]) | Err(_) => break,
+                        Ok(avail) => {
+                            if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+                                reader.consume(pos + 1);
+                                break;
+                            }
+                            let len = avail.len();
+                            reader.consume(len);
+                        }
+                    }
+                }
+                continue;
+            }
+            if buf.iter().all(|b| b.is_ascii_whitespace()) {
+                continue;
+            }
+            if let Ok(rec) = serde_json::from_slice::<T>(&buf) {
+                out.push(rec);
+            }
+        }
+    }
+    out
+}
+
 /// Load chat.jsonl: ALL newline-delimited records, oldest first. Corrupt
 /// lines are skipped. (Pre-fix files may hold one giant concatenated line —
 /// repair tooling splits those; this loader only reads proper NDJSON.)
 /// Full chat history from chat.jsonl (oldest first). Missing/corrupt tail
 /// lines skipped — same contract as read_routing_log.
 pub(crate) fn read_chat_records(data_dir: &std::path::Path) -> Vec<ChatMessage> {
-    let path = data_dir.join("chat.jsonl");
-    let Ok(raw) = std::fs::read_to_string(&path) else {
-        return Vec::new();
-    };
-    raw.lines()
-        .filter_map(|l| serde_json::from_str::<ChatMessage>(l).ok())
-        .collect()
+    read_ndjson_rotated(data_dir, "chat.jsonl")
 }
 
 fn hash_pw_legacy(salt: &str, pw: &str) -> String {
@@ -1040,17 +1226,424 @@ pub fn gen_admin_password() -> String {
         .join("-")
 }
 
+/// Return a human-readable reason when `ip` is a forbidden egress target
+/// (unspecified, cloud IMDS / link-local, broadcast, multicast, or loopback when
+/// `!allow_loopback`). IPv4-mapped IPv6 addresses are unwrapped first.
+pub fn is_forbidden_ip(ip: std::net::IpAddr, allow_loopback: bool) -> Option<&'static str> {
+    let ip = match ip {
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => std::net::IpAddr::V4(v4),
+            None => std::net::IpAddr::V6(v6),
+        },
+        v4 => v4,
+    };
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            if v4.octets()[0] == 0 {
+                Some("unspecified IPv4 address (0.0.0.0/8)")
+            } else if v4.is_link_local() {
+                Some("link-local / cloud metadata IPv4 address (169.254.0.0/16)")
+            } else if v4.is_broadcast() {
+                Some("broadcast IPv4 address")
+            } else if v4.is_multicast() {
+                Some("multicast IPv4 address")
+            } else if v4 == std::net::Ipv4Addr::new(100, 100, 100, 200) {
+                Some("cloud metadata IPv4 address (100.100.100.200)")
+            } else if !allow_loopback && v4.is_loopback() {
+                Some("loopback IPv4 address")
+            } else {
+                None
+            }
+        }
+        std::net::IpAddr::V6(v6) => {
+            const AWS_V6_IMDS: std::net::Ipv6Addr =
+                std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
+            if v6.is_unspecified() {
+                Some("unspecified IPv6 address (::)")
+            } else if v6.is_multicast() {
+                Some("multicast IPv6 address (ff00::/8)")
+            } else if (v6.segments()[0] & 0xffc0) == 0xfe80 {
+                Some("link-local IPv6 address (fe80::/10)")
+            } else if v6 == AWS_V6_IMDS {
+                Some("cloud metadata IPv6 address (fd00:ec2::254)")
+            } else if !allow_loopback && v6.is_loopback() {
+                Some("loopback IPv6 address (::1)")
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// True when `u`'s host is `localhost`, `*.localhost`, or a loopback IPv4/IPv6
+/// literal (including IPv4-mapped `::ffff:127.x.x.x`).
+pub fn url_is_loopback(u: &url::Url) -> bool {
+    match u.host() {
+        Some(url::Host::Domain(dom)) => {
+            let norm = dom.trim_end_matches('.').to_ascii_lowercase();
+            norm == "localhost" || norm.ends_with(".localhost")
+        }
+        Some(url::Host::Ipv4(v4)) => v4.is_loopback(),
+        Some(url::Host::Ipv6(v6)) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+        None => false,
+    }
+}
+
+/// Validate a peer-declared URL: http(s) only, non-empty host, no userinfo or
+/// fragment, no cloud metadata hostnames, and no forbidden IP literals.
+pub fn validate_peer_url(raw: &str, allow_loopback: bool) -> anyhow::Result<url::Url> {
+    let u = url::Url::parse(raw).map_err(|_| anyhow::anyhow!("invalid URL"))?;
+    match u.scheme() {
+        "http" | "https" => {}
+        s => anyhow::bail!("scheme '{s}' not allowed (http/https only)"),
+    }
+    let Some(host) = u.host_str() else {
+        anyhow::bail!("URL must have a host");
+    };
+    if host.is_empty() {
+        anyhow::bail!("URL must have a host");
+    }
+    if !u.username().is_empty() || u.password().is_some() {
+        anyhow::bail!("URL must not include userinfo");
+    }
+    if u.fragment().is_some() {
+        anyhow::bail!("URL must not include a fragment");
+    }
+    let norm = host.trim_end_matches('.').to_ascii_lowercase();
+    if matches!(
+        norm.as_str(),
+        "metadata.google.internal" | "metadata.goog" | "instance-data" | "metadata"
+    ) {
+        anyhow::bail!("cloud metadata hostname is forbidden");
+    }
+    if url_is_loopback(&u) && !allow_loopback {
+        anyhow::bail!("loopback URLs are disabled");
+    }
+    match u.host() {
+        Some(url::Host::Ipv4(v4)) => {
+            if let Some(reason) = is_forbidden_ip(std::net::IpAddr::V4(v4), allow_loopback) {
+                anyhow::bail!("{reason}");
+            }
+        }
+        Some(url::Host::Ipv6(v6)) => {
+            if let Some(reason) = is_forbidden_ip(std::net::IpAddr::V6(v6), allow_loopback) {
+                anyhow::bail!("{reason}");
+            }
+        }
+        _ => {}
+    }
+    Ok(u)
+}
+
 /// Validate a peer-declared URL: http(s) only, has host. Deny-by-default egress starts here.
 pub fn validate_url(url: &str) -> anyhow::Result<()> {
-    let u = url::Url::parse(url).map_err(|_| anyhow::anyhow!("invalid URL"))?;
-    match u.scheme() {
-        "http" | "https" => {
-            if u.host_str().is_none() {
-                anyhow::bail!("URL must have a host");
+    validate_peer_url(url, true).map(|_| ())
+}
+
+/// Pre-flight egress SSRF & DNS-rebinding check for outbound HTTP requests.
+/// Non-localhost domain names must resolve to at least one address, and every
+/// resolved IP must pass `is_forbidden_ip(..., false)`.
+pub async fn check_egress_url(target: &str, allow_loopback: bool) -> Result<(), String> {
+    let u = validate_peer_url(target, allow_loopback).map_err(|e| e.to_string())?;
+    if let Some(url::Host::Domain(dom)) = u.host() {
+        let norm = dom.trim_end_matches('.').to_ascii_lowercase();
+        if norm != "localhost" && !norm.ends_with(".localhost") {
+            let port = u.port_or_known_default().unwrap_or(80);
+            let addrs = tokio::net::lookup_host((dom, port))
+                .await
+                .map_err(|e| format!("DNS resolution failed for {dom}: {e}"))?;
+            let mut count = 0usize;
+            for addr in addrs {
+                count += 1;
+                if let Some(reason) = is_forbidden_ip(addr.ip(), false) {
+                    return Err(format!(
+                        "resolved IP {} for {dom} is forbidden: {reason}",
+                        addr.ip()
+                    ));
+                }
             }
-            Ok(())
+            if count == 0 {
+                return Err(format!("DNS resolution returned no addresses for {dom}"));
+            }
         }
-        s => anyhow::bail!("scheme '{s}' not allowed (http/https only)"),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn ssrf_ip_rules() {
+        // Always forbidden
+        assert!(is_forbidden_ip(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)), true).is_some());
+        assert!(is_forbidden_ip(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)), true).is_some());
+        assert!(is_forbidden_ip(IpAddr::V4(Ipv4Addr::new(255, 255, 255, 255)), true).is_some());
+        assert!(is_forbidden_ip(IpAddr::V4(Ipv4Addr::new(224, 0, 0, 1)), true).is_some());
+        assert!(is_forbidden_ip(IpAddr::V4(Ipv4Addr::new(100, 100, 100, 200)), true).is_some());
+        assert!(is_forbidden_ip(IpAddr::V6(Ipv6Addr::UNSPECIFIED), true).is_some());
+        assert!(
+            is_forbidden_ip(IpAddr::V6("fe80::1".parse::<Ipv6Addr>().unwrap()), true).is_some()
+        );
+        assert!(is_forbidden_ip(
+            IpAddr::V6("fd00:ec2::254".parse::<Ipv6Addr>().unwrap()),
+            true
+        )
+        .is_some());
+        assert!(is_forbidden_ip(
+            IpAddr::V6("::ffff:169.254.169.254".parse::<Ipv6Addr>().unwrap()),
+            true
+        )
+        .is_some());
+
+        // Tailscale CGNAT (other than 100.100.100.200) and normal LAN allowed
+        assert!(is_forbidden_ip(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)), false).is_none());
+        assert!(is_forbidden_ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)), false).is_none());
+
+        // Loopback gated by allow_loopback (including IPv4-mapped IPv6)
+        assert!(is_forbidden_ip(IpAddr::V4(Ipv4Addr::LOCALHOST), true).is_none());
+        assert!(is_forbidden_ip(IpAddr::V4(Ipv4Addr::LOCALHOST), false).is_some());
+        assert!(is_forbidden_ip(IpAddr::V6(Ipv6Addr::LOCALHOST), true).is_none());
+        assert!(is_forbidden_ip(IpAddr::V6(Ipv6Addr::LOCALHOST), false).is_some());
+        assert!(is_forbidden_ip(
+            IpAddr::V6("::ffff:127.0.0.1".parse::<Ipv6Addr>().unwrap()),
+            false
+        )
+        .is_some());
+    }
+
+    #[test]
+    fn peer_url_validation() {
+        assert!(validate_peer_url("http://127.0.0.1:8080/", true).is_ok());
+        assert!(validate_peer_url("http://127.0.0.1:8080/", false).is_err());
+        assert!(validate_peer_url("http://localhost:8080/", false).is_err());
+        assert!(validate_peer_url("http://sub.localhost./", false).is_err());
+        assert!(validate_peer_url("http://[::ffff:127.0.0.1]:8080/", false).is_err());
+        assert!(validate_peer_url("http://user:pass@10.0.0.1:8080/", true).is_err());
+        assert!(validate_peer_url("http://10.0.0.1:8080/#frag", true).is_err());
+        assert!(validate_peer_url("http://Metadata.Google.Internal./", true).is_err());
+        assert!(validate_peer_url("http://metadata.goog/", true).is_err());
+        assert!(validate_peer_url("http://instance-data/", true).is_err());
+        assert!(validate_peer_url("http://metadata/", true).is_err());
+        assert!(validate_peer_url("http://169.254.169.254/latest/meta-data", true).is_err());
+        assert!(validate_peer_url("ftp://10.0.0.1/", true).is_err());
+    }
+
+    #[tokio::test]
+    async fn metrics_cardinality_capped_at_4096() {
+        let dir = std::env::temp_dir().join(format!("agw-metrics-cap-{}", gen_token()));
+        let app = App::load(dir.clone()).await.unwrap();
+        for i in 0..4100 {
+            app.log_route(RouteEntry {
+                ts: 1,
+                src: format!("src-{i}"),
+                dst: "dst-a".into(),
+                method: "POST".into(),
+                status: 200,
+                bytes: 10,
+                latency_ms: 1,
+                rpc_method: None,
+                rpc_id: None,
+                preview: None,
+                resp_preview: None,
+                task_state: None,
+                task_id: None,
+                context_id: None,
+            })
+            .await;
+        }
+        let m = app.metrics.lock().unwrap();
+        assert!(m.len() <= 4096);
+        assert_eq!(m.len(), 4096);
+        assert_eq!(m.get("_other\t_other\tOTHER\t0"), Some(&5));
+        drop(m);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn password_bounds_and_session_invalidation() {
+        let dir = std::env::temp_dir().join(format!("agw-pw-bounds-{}", gen_token()));
+        let app = App::load(dir.clone()).await.unwrap();
+        let long_pw = "a".repeat(257);
+        assert_eq!(
+            app.set_admin_password(None, &long_pw).await,
+            Err("password must be at most 256 bytes")
+        );
+        assert!(!app.verify_admin_password(&long_pw).await);
+
+        let initial = "a".repeat(256);
+        assert!(app.set_admin_password(None, &initial).await.is_ok());
+        assert!(app.verify_admin_password(&initial).await);
+
+        let s1 = app.create_session();
+        let s2 = app.create_session();
+        assert!(app.session_valid(&s1));
+        assert!(app.session_valid(&s2));
+
+        // Changing an existing password revokes all existing sessions.
+        assert!(app
+            .set_admin_password(Some(&initial), "new-secret-pass-2")
+            .await
+            .is_ok());
+        assert!(!app.session_valid(&s1));
+        assert!(!app.session_valid(&s2));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn sessions_capped_at_256() {
+        let dir = std::env::temp_dir().join(format!("agw-sess-cap-{}", gen_token()));
+        let app = App::load(dir.clone()).await.unwrap();
+        // Insert an expired entry and one with the smallest future expiry.
+        let expired = "expired_tok".to_string();
+        let oldest = "oldest_tok".to_string();
+        {
+            let mut s = app.sessions.lock().unwrap();
+            let ts = now();
+            s.insert(expired.clone(), ts - 10);
+            s.insert(oldest.clone(), ts + 5);
+            for i in 0..255 {
+                s.insert(format!("tok-{i}"), ts + 1000 + i as i64);
+            }
+        }
+        let newest = app.create_session();
+        let s = app.sessions.lock().unwrap();
+        assert_eq!(s.len(), 256);
+        assert!(!s.contains_key(&expired));
+        assert!(!s.contains_key(&oldest));
+        assert!(s.contains_key(&newest));
+        drop(s);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn private_atomic_persist_and_gateway_rotation() {
+        let dir = std::env::temp_dir().join(format!("agw-priv-persist-{}", gen_token()));
+        let app = App::load(dir.clone()).await.unwrap();
+        let old_gw = app.inner.read().await.gateway_token.clone();
+        let new_gw = app.regenerate_gateway().await;
+        assert_ne!(old_gw, new_gw);
+        assert_eq!(app.inner.read().await.gateway_token, new_gw);
+
+        let state_path = dir.join("state.json");
+        assert!(state_path.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&state_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let log_path = dir.join("test.jsonl");
+        let rotated_path = dir.join("test.jsonl.1");
+        append_private_rotated(&log_path, &rotated_path, 20, "12345678901\n").unwrap();
+        append_private_rotated(&log_path, &rotated_path, 20, "abcdefghijk\n").unwrap();
+        assert!(rotated_path.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&log_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn v1_wrapped_task_state_and_context_extraction() {
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": "1",
+            "result": {
+                "task": {
+                    "kind": "task",
+                    "id": "t-v1",
+                    "contextId": "ctx-v1",
+                    "status": { "state": "TASK_STATE_WORKING" }
+                }
+            }
+        });
+        let raw = serde_json::to_vec(&body).unwrap();
+        let (state, tid, _) = audit_extract_response(&raw);
+        assert_eq!(state.as_deref(), Some("TASK_STATE_WORKING"));
+        assert_eq!(tid.as_deref(), Some("t-v1"));
+        assert_eq!(
+            audit_extract_response_context(&raw).as_deref(),
+            Some("ctx-v1")
+        );
+
+        let flat = serde_json::json!({
+            "result": { "contextId": "ctx-flat" }
+        });
+        let flat_raw = serde_json::to_vec(&flat).unwrap();
+        assert_eq!(
+            audit_extract_response_context(&flat_raw).as_deref(),
+            Some("ctx-flat")
+        );
+    }
+
+    #[test]
+    fn read_ndjson_rotated_streams_dot1_then_current() {
+        let dir = std::env::temp_dir().join(format!("agw-ndjson-rot-{}", gen_token()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let chat_1 = dir.join("chat.jsonl.1");
+        let chat_0 = dir.join("chat.jsonl");
+        let m1 = ChatMessage {
+            id: 1,
+            ts: 10,
+            conv: "dm:a:b".into(),
+            src: "a".into(),
+            text: "older".into(),
+            kind: "chat".into(),
+            status: "ok".into(),
+            error: None,
+        };
+        let m2 = ChatMessage {
+            id: 2,
+            ts: 20,
+            conv: "dm:a:b".into(),
+            src: "b".into(),
+            text: "newer".into(),
+            kind: "chat".into(),
+            status: "ok".into(),
+            error: None,
+        };
+        let mut rot_bytes = Vec::new();
+        rot_bytes.extend_from_slice(serde_json::to_string(&m1).unwrap().as_bytes());
+        rot_bytes.extend_from_slice(b"\nnot-json\n\xff\xfe\xfd\n");
+        rot_bytes.extend_from_slice(&vec![b'x'; MAX_NDJSON_LINE + 32]);
+        rot_bytes.extend_from_slice(b"\n");
+        rot_bytes.extend_from_slice(serde_json::to_string(&m2).unwrap().as_bytes());
+        rot_bytes.extend_from_slice(b"\n");
+        std::fs::write(&chat_1, &rot_bytes).unwrap();
+
+        let m3 = ChatMessage {
+            id: 3,
+            ts: 30,
+            conv: "dm:a:b".into(),
+            src: "a".into(),
+            text: "newest".into(),
+            kind: "chat".into(),
+            status: "ok".into(),
+            error: None,
+        };
+        std::fs::write(
+            &chat_0,
+            format!("\n{}\n", serde_json::to_string(&m3).unwrap()),
+        )
+        .unwrap();
+
+        let records = read_chat_records(&dir);
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[0].text, "older");
+        assert_eq!(records[1].text, "newer");
+        assert_eq!(records[2].text, "newest");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
 

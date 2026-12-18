@@ -71,10 +71,14 @@ both paths log a RouteEntry (ring + routing.jsonl + SSE broadcast)
 1. Add the route in `lib.rs::router()`.
 2. Implement the handler in the right module; keep the security invariants:
    auth before work, size caps before decode, metadata-only logs.
-3. Add a template if it's a UI page (extend `layout.html`; use the token
-   system in `assets/app.css`).
-4. Add an integration test in `tests/gateway.rs` (oneshot + fake peer).
-5. `cargo fmt && cargo clippy && cargo test`.
+3. For UI features, add/update the Preact + TypeScript view under `ui/src/`
+   (`ui/src/pages/`, `ui/src/components/`, `ui/src/lib/`, `ui/src/App.tsx`,
+   and theme styles in `ui/src/style.css`; wire any new SPA route in both
+   `ui/src/App.tsx` and `src/lib.rs::router()`), then rebuild `ui/dist/` with
+   `npm --prefix ui run build`.
+4. Add an integration test in `tests/gateway.rs` (oneshot + fake peer), and
+   UI unit tests in `ui/src/` if applicable.
+5. `npm --prefix ui test && npm --prefix ui run build && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test --test gateway -- --test-threads=1`.
 
 ## Debugging
 

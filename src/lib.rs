@@ -10,6 +10,7 @@ pub mod peers;
 pub mod state;
 pub mod tasks;
 
+use axum::extract::DefaultBodyLimit;
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -21,7 +22,9 @@ use std::sync::Arc;
 #[folder = "ui/dist/"]
 struct Assets;
 
-async fn asset(axum::extract::Path(path): axum::extract::Path<String>) -> impl IntoResponse {
+const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
+
+async fn asset(axum::extract::Path(path): axum::extract::Path<String>) -> Response {
     match Assets::get(&path) {
         Some(f) => {
             let mime = match path.rsplit('.').next() {
@@ -42,17 +45,22 @@ async fn asset(axum::extract::Path(path): axum::extract::Path<String>) -> impl I
                 [
                     (axum::http::header::CONTENT_TYPE, mime),
                     (axum::http::header::CACHE_CONTROL, "no-cache"),
+                    (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
                 ],
                 f.data,
             )
+                .into_response()
         }
         None => (
+            axum::http::StatusCode::NOT_FOUND,
             [
                 (axum::http::header::CONTENT_TYPE, "text/plain"),
                 (axum::http::header::CACHE_CONTROL, "no-cache"),
+                (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
             ],
-            std::borrow::Cow::Borrowed(&b"not found"[..]),
-        ),
+            "not found",
+        )
+            .into_response(),
     }
 }
 
@@ -64,6 +72,10 @@ async fn spa() -> Response {
             [
                 (axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8"),
                 (axum::http::header::CACHE_CONTROL, "no-cache"),
+                (axum::http::header::X_FRAME_OPTIONS, "DENY"),
+                (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                (axum::http::header::REFERRER_POLICY, "no-referrer"),
+                (axum::http::header::CONTENT_SECURITY_POLICY, CSP),
             ],
             f.data,
         )
@@ -74,6 +86,14 @@ async fn spa() -> Response {
         )
             .into_response(),
     }
+}
+
+/// Unauthenticated liveness probe for container healthchecks.
+async fn healthz() -> impl IntoResponse {
+    (
+        axum::http::StatusCode::OK,
+        axum::Json(serde_json::json!({"ok": true})),
+    )
 }
 
 pub fn router(app: Arc<App>) -> axum::Router {
@@ -97,12 +117,20 @@ pub fn router(app: Arc<App>) -> axum::Router {
         .route("/api/settings/password", post(api::set_password_json))
         .route("/api/settings/humans", post(api::create_human_json))
         .route(
+            "/api/settings/humans/{name}/rotate",
+            post(api::rotate_human_json),
+        )
+        .route(
             "/api/settings/humans/{name}/delete",
             post(api::delete_human_json),
         )
         .route(
             "/api/settings/bootstrap/regenerate",
             post(api::regenerate_bootstrap_json),
+        )
+        .route(
+            "/api/settings/gateway/regenerate",
+            post(api::regenerate_gateway_json),
         )
         .route("/api/tasks", get(tasks::list))
         .route("/api/tasks/{id}", get(tasks::detail))
@@ -147,6 +175,18 @@ pub fn router(app: Arc<App>) -> axum::Router {
             login::require_admin,
         ));
 
+    let proxy_routes = Router::new()
+        .route("/peer/{name}", axum::routing::any(peers::proxy))
+        // ponytail: empty-rest match; axum 0.8 wildcard does not match "" so
+        // `/peer/name/` (agent-card URLs end in `/`) fell through to admin 303
+        .route("/peer/{name}/", axum::routing::any(peers::proxy))
+        .route("/peer/{name}/{*rest}", axum::routing::any(peers::proxy))
+        .layer(DefaultBodyLimit::max(4 * 1024 * 1024 + 64 * 1024));
+
+    let channel_response_route = Router::new()
+        .route("/channel/response/{id}", post(channel::channel_response))
+        .layer(DefaultBodyLimit::max(6 * 1024 * 1024));
+
     Router::new()
         .route(
             "/register",
@@ -154,15 +194,10 @@ pub fn router(app: Arc<App>) -> axum::Router {
                 .patch(peers::update)
                 .delete(peers::deregister),
         )
+        .route("/healthz", get(healthz))
         .route("/.well-known/agent.json", get(peers::agent_card))
         .route("/.well-known/agent-card.json", get(peers::agent_card))
-        .route("/peer/{name}", axum::routing::any(peers::proxy))
-        // ponytail: empty-rest match; axum 0.8 wildcard does not match "" so
-        // `/peer/name/` (agent-card URLs end in `/`) fell through to admin 303
-        .route("/peer/{name}/", axum::routing::any(peers::proxy))
-        .route("/peer/{name}/{*rest}", axum::routing::any(peers::proxy))
         .route("/channel", get(channel::channel_open))
-        .route("/channel/response/{id}", post(channel::channel_response))
         // token-gated, NOT behind require_admin (metrics does its own auth)
         .route("/metrics", get(admin::metrics))
         .route("/login", get(spa).post(login::login))
@@ -172,6 +207,8 @@ pub fn router(app: Arc<App>) -> axum::Router {
         .route("/api/login", post(login::api_login))
         .route("/logout", post(login::logout))
         .route("/assets/{*path}", get(asset))
+        .merge(proxy_routes)
+        .merge(channel_response_route)
         .merge(admin_ui)
         .with_state(app)
 }

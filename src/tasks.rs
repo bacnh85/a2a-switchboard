@@ -143,17 +143,37 @@ fn observe_locked(
     mut map: std::sync::RwLockWriteGuard<'_, HashMap<String, TaskEntry>>,
     e: &RouteEntry,
 ) {
-    if !is_message_send(e.rpc_method.as_deref()) {
+    let is_send = is_message_send(e.rpc_method.as_deref());
+    let is_followup = matches!(
+        e.rpc_method.as_deref(),
+        Some("tasks/cancel" | "CancelTask" | "tasks/get" | "GetTask")
+    );
+    if !is_send && !is_followup {
         return;
     }
-    let state = e
-        .task_state
-        .as_deref()
-        .map(normalize)
-        .or_else(|| e.task_id.as_ref().map(|_| "submitted".to_string()));
+    let state = if is_followup {
+        e.task_state.as_deref().map(normalize)
+    } else {
+        e.task_state
+            .as_deref()
+            .map(normalize)
+            .or_else(|| e.task_id.as_ref().map(|_| "submitted".to_string()))
+    };
     let Some(state) = state else { return };
-    let Some(key) = e.task_id.clone().or_else(|| e.rpc_id.clone()) else {
-        return;
+    let key = if is_followup {
+        let Some(tid) = e.task_id.clone() else {
+            return;
+        };
+        tid
+    } else {
+        let Some(k) = e
+            .task_id
+            .clone()
+            .or_else(|| e.rpc_id.as_ref().map(|rid| format!("rpc:{}:{rid}", e.dst)))
+        else {
+            return;
+        };
+        k
     };
     if let Some(t) = map.get_mut(&key) {
         if e.context_id.is_some() {
@@ -162,12 +182,14 @@ fn observe_locked(
         if e.task_id.is_some() {
             t.a2a = true;
         }
-        t.src = e.src.clone();
-        t.dst = e.dst.clone();
-        t.updated_ts = e.ts;
-        if e.preview.is_some() {
-            t.request_preview = e.preview.clone();
+        if is_send {
+            t.src = e.src.clone();
+            t.dst = e.dst.clone();
+            if e.preview.is_some() {
+                t.request_preview = e.preview.clone();
+            }
         }
+        t.updated_ts = e.ts;
         t.response_preview = e.resp_preview.clone();
         if t.history.last().map(|h| h.state.as_str()) != Some(state.as_str()) {
             t.history.push(TaskHistory {
@@ -177,6 +199,9 @@ fn observe_locked(
             });
             t.state = state;
         }
+        return;
+    }
+    if is_followup {
         return;
     }
     map.insert(
@@ -358,20 +383,25 @@ pub async fn cancel(
     .await;
     match res {
         Ok((status, body)) => {
-            // Cancel responses carry the task object with its new state; the
-            // cancel method isn't observed (not message/send), so apply it here.
+            // Cancel responses carry the task object with its new state;
+            // deliver -> log_route -> tasks.observe already handles updates
+            // carrying task_id + task_state, so only apply this fallback if
+            // history does not already end with that normalized state.
             if let Some(b) = body.as_deref() {
                 let (state, _, _) = crate::state::audit_extract_response(b.as_bytes());
                 if let Some(s) = state {
+                    let norm_state = normalize(&s);
                     if let Some(mut t) = app.tasks.get(&id).await {
-                        t.state = normalize(&s);
-                        t.updated_ts = now();
-                        t.history.push(TaskHistory {
-                            ts: t.updated_ts,
-                            state: t.state.clone(),
-                            status: status.as_u16(),
-                        });
-                        app.tasks.insert(t);
+                        if !t.history.last().is_some_and(|h| h.state == norm_state) {
+                            t.state = norm_state;
+                            t.updated_ts = now();
+                            t.history.push(TaskHistory {
+                                ts: t.updated_ts,
+                                state: t.state.clone(),
+                                status: status.as_u16(),
+                            });
+                            app.tasks.insert(t);
+                        }
                     }
                 }
             }
@@ -414,6 +444,91 @@ mod tests {
         let (v, _total) = rt.block_on(tasks.list("input-required", "", 100));
         assert_eq!(v.len(), 1, "{v:?}");
         assert_eq!(v[0].state, "input-required");
+    }
+
+    #[test]
+    fn rpc_id_fallback_is_scoped_by_dst_and_followups_only_update_existing() {
+        let tasks = Tasks::default();
+        let mk_entry = |rpc_method: &str,
+                        dst: &str,
+                        task_id: Option<&str>,
+                        rpc_id: Option<&str>,
+                        task_state: Option<&str>| RouteEntry {
+            ts: 100,
+            src: "caller".into(),
+            dst: dst.into(),
+            method: "POST".into(),
+            status: 200,
+            bytes: 1,
+            latency_ms: 1,
+            rpc_method: Some(rpc_method.into()),
+            rpc_id: rpc_id.map(str::to_string),
+            preview: None,
+            resp_preview: None,
+            task_state: task_state.map(str::to_string),
+            task_id: task_id.map(str::to_string),
+            context_id: None,
+        };
+
+        futures_executor_block_on(async {
+            // Same rpc_id=1 across two destinations creates two separate tasks.
+            tasks
+                .observe(&mk_entry(
+                    "message/send",
+                    "agent-a",
+                    None,
+                    Some("1"),
+                    Some("completed"),
+                ))
+                .await;
+            tasks
+                .observe(&mk_entry(
+                    "message/send",
+                    "agent-b",
+                    None,
+                    Some("1"),
+                    Some("working"),
+                ))
+                .await;
+            assert!(tasks.get("rpc:agent-a:1").await.is_some());
+            assert!(tasks.get("rpc:agent-b:1").await.is_some());
+
+            // Followup for unknown task_id or rpc_id must not create a new task.
+            tasks
+                .observe(&mk_entry(
+                    "tasks/get",
+                    "agent-a",
+                    Some("missing-task"),
+                    Some("99"),
+                    Some("completed"),
+                ))
+                .await;
+            assert!(tasks.get("missing-task").await.is_none());
+            assert!(tasks.get("rpc:agent-a:99").await.is_none());
+
+            // Followup for an existing task updates it.
+            tasks
+                .observe(&mk_entry(
+                    "message/send",
+                    "agent-a",
+                    Some("real-task"),
+                    Some("2"),
+                    Some("working"),
+                ))
+                .await;
+            tasks
+                .observe(&mk_entry(
+                    "tasks/cancel",
+                    "agent-a",
+                    Some("real-task"),
+                    Some("3"),
+                    Some("canceled"),
+                ))
+                .await;
+            let t = tasks.get("real-task").await.unwrap();
+            assert_eq!(t.state, "canceled");
+            assert_eq!(t.history.len(), 2);
+        });
     }
 
     fn futures_executor_block_on(f: impl std::future::Future<Output = ()>) {

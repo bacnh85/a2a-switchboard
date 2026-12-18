@@ -183,6 +183,9 @@ fn peer_json(app: &AppState, p: &Peer) -> serde_json::Value {
         "last_ip": p.last_ip,
         "reg_ip": p.reg_ip,
         "auto_accepted": p.auto_accepted,
+        "last_error": p.last_error,
+        "last_probe_ts": p.last_probe_ts,
+        "last_ok_ts": p.last_ok_ts,
         "card": if p.card.is_null() { None } else { Some(p.card.clone()) },
     })
 }
@@ -349,9 +352,18 @@ pub struct LogsApiQuery {
     pub from: Option<String>,
     /// unix seconds — inclusive upper bound
     pub to: Option<String>,
-    /// cursor: only entries strictly older than this ts
+    /// legacy cursor: only entries strictly older than this ts
     pub before: Option<String>,
+    /// lossless cursor: "<ts>:<skip>"
+    pub cursor: Option<String>,
     pub n: Option<usize>,
+}
+
+fn parse_cursor(raw: &str) -> Option<(i64, usize)> {
+    let (ts_s, skip_s) = raw.split_once(':')?;
+    let ts = ts_s.parse::<i64>().ok()?;
+    let skip = skip_s.parse::<usize>().ok()?;
+    Some((ts, skip))
 }
 
 /// GET /api/logs — filtered audit trail with cursor pagination. Prefers the
@@ -366,6 +378,7 @@ pub async fn logs(State(app): State<AppState>, Query(q): Query<LogsApiQuery>) ->
     let from = q.from.as_deref().and_then(|s| s.parse::<i64>().ok());
     let to = q.to.as_deref().and_then(|s| s.parse::<i64>().ok());
     let before = q.before.as_deref().and_then(|s| s.parse::<i64>().ok());
+    let parsed_cursor = q.cursor.as_deref().and_then(parse_cursor);
     let n = q.n.unwrap_or(500).clamp(1, 5000);
 
     let data_dir = app.data_dir.clone();
@@ -396,7 +409,23 @@ pub async fn logs(State(app): State<AppState>, Query(q): Query<LogsApiQuery>) ->
     // newest first
     filtered.reverse();
     let total_matched = filtered.len() as u64;
-    if let Some(b) = before {
+    if let Some((c_ts, c_skip)) = parsed_cursor {
+        let mut skipped = 0usize;
+        filtered.retain(|e| {
+            if e.ts > c_ts {
+                false
+            } else if e.ts == c_ts {
+                if skipped < c_skip {
+                    skipped += 1;
+                    false
+                } else {
+                    true
+                }
+            } else {
+                true
+            }
+        });
+    } else if let Some(b) = before {
         filtered.retain(|e| e.ts < b);
     }
     let has_more = filtered.len() > n;
@@ -406,10 +435,23 @@ pub async fn logs(State(app): State<AppState>, Query(q): Query<LogsApiQuery>) ->
     } else {
         None
     };
+    let next_cursor = if has_more {
+        filtered.last().map(|last| {
+            let same_ts = filtered.iter().filter(|e| e.ts == last.ts).count();
+            let carry = match parsed_cursor {
+                Some((c_ts, c_skip)) if c_ts == last.ts => c_skip,
+                _ => 0,
+            };
+            format!("{}:{}", last.ts, same_ts + carry)
+        })
+    } else {
+        None
+    };
     Json(serde_json::json!({
         "entries": filtered,
         "total_matched": total_matched,
         "next_before_ts": next_before_ts,
+        "next_cursor": next_cursor,
     }))
     .into_response()
 }
@@ -539,10 +581,25 @@ pub async fn set_password_json(
             "password must be at least 8 characters",
         );
     }
+    if f.new.len() > 256 {
+        return err_json(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "password must be at most 256 bytes",
+        );
+    }
     let cur = f.current.as_deref().filter(|s| !s.is_empty());
     match app.set_admin_password(cur, &f.new).await {
-        Ok(()) => Json(serde_json::json!({"ok": true})).into_response(),
-        Err(_) => err_json(StatusCode::UNAUTHORIZED, "current password is wrong"),
+        Ok(()) => {
+            let tok = app.create_session();
+            crate::login::session_response(Json(serde_json::json!({"ok": true})), tok)
+        }
+        Err(msg) => {
+            if msg.contains("256") || msg.contains("8") {
+                err_json(StatusCode::UNPROCESSABLE_ENTITY, msg)
+            } else {
+                err_json(StatusCode::UNAUTHORIZED, "current password is wrong")
+            }
+        }
     }
 }
 
@@ -590,9 +647,41 @@ pub async fn delete_human_json(State(app): State<AppState>, Path(name): Path<Str
     }
 }
 
-/// POST /api/settings/bootstrap/regenerate → {token}
+/// POST /api/settings/humans/{name}/rotate → {ok, token}
+pub async fn rotate_human_json(State(app): State<AppState>, Path(name): Path<String>) -> Response {
+    let new_token = crate::state::gen_token();
+    let new_fp = crate::state::fingerprint(&new_token);
+    let found = {
+        let mut inner = app.inner.write().await;
+        if let Some(p) = inner
+            .peers
+            .iter_mut()
+            .find(|p| p.name == name && p.kind == PeerKind::Human)
+        {
+            p.caller_token = Some(new_token.clone());
+            p.fingerprint = new_fp;
+            true
+        } else {
+            false
+        }
+    };
+    if !found {
+        return err_json(StatusCode::NOT_FOUND, "no such operator");
+    }
+    app.persist().await;
+    app.emit_peers("rotate", &name);
+    Json(serde_json::json!({"ok": true, "token": new_token})).into_response()
+}
+
+/// POST /api/settings/bootstrap/regenerate → {ok, token}
 pub async fn regenerate_bootstrap_json(State(app): State<AppState>) -> Response {
     let token = app.regenerate_bootstrap().await;
+    Json(serde_json::json!({"ok": true, "token": token})).into_response()
+}
+
+/// POST /api/settings/gateway/regenerate → {ok, token}
+pub async fn regenerate_gateway_json(State(app): State<AppState>) -> Response {
+    let token = app.regenerate_gateway().await;
     Json(serde_json::json!({"ok": true, "token": token})).into_response()
 }
 
@@ -616,6 +705,7 @@ pub async fn reject_peer_json(State(app): State<AppState>, Path(name): Path<Stri
             .peers
             .retain(|p| !(p.name == name && p.state == PeerState::Pending));
     }
+    app.channels.drop_all(&name);
     app.persist().await;
     app.emit_peers("reject", &name);
     action_guard(&name)
@@ -635,7 +725,107 @@ pub async fn delete_peer_json(State(app): State<AppState>, Path(name): Path<Stri
             r.members.retain(|m| m != &name);
         }
     }
+    app.channels.drop_all(&name);
     app.persist().await;
     app.emit_peers("delete", &name);
     action_guard(&name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{gen_token, App, RouteEntry};
+
+    async fn call_logs(app: &AppState, q: LogsApiQuery) -> serde_json::Value {
+        let resp = logs(State(app.clone()), Query(q)).await;
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn logs_cursor_pages_losslessly_across_same_second_bursts() {
+        let dir = std::env::temp_dir().join(format!("agw-logs-cursor-{}", gen_token()));
+        let app = std::sync::Arc::new(App::load(dir.clone()).await.unwrap());
+
+        // 6 entries across timestamps 10, 20, 20, 20, 20, 30 (oldest first).
+        for (i, ts) in [10i64, 20, 20, 20, 20, 30].into_iter().enumerate() {
+            app.log_route(RouteEntry {
+                ts,
+                src: format!("s{i}"),
+                dst: "dst".into(),
+                method: "POST".into(),
+                status: 200,
+                bytes: 1,
+                latency_ms: 1,
+                rpc_method: None,
+                rpc_id: None,
+                preview: None,
+                resp_preview: None,
+                task_state: None,
+                task_id: None,
+                context_id: None,
+            })
+            .await;
+        }
+
+        // Page 1 (n=2): expects s5 (30), s4 (20) -> next_cursor = "20:1"
+        let p1 = call_logs(
+            &app,
+            LogsApiQuery {
+                n: Some(2),
+                ..Default::default()
+            },
+        )
+        .await;
+        let srcs1: Vec<&str> = p1["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["src"].as_str().unwrap())
+            .collect();
+        assert_eq!(srcs1, vec!["s5", "s4"]);
+        assert_eq!(p1["next_cursor"].as_str(), Some("20:1"));
+
+        // Page 2 (n=2, cursor="20:1"): expects s3 (20), s2 (20) -> next_cursor = "20:3"
+        let p2 = call_logs(
+            &app,
+            LogsApiQuery {
+                n: Some(2),
+                cursor: p1["next_cursor"].as_str().map(str::to_string),
+                ..Default::default()
+            },
+        )
+        .await;
+        let srcs2: Vec<&str> = p2["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["src"].as_str().unwrap())
+            .collect();
+        assert_eq!(srcs2, vec!["s3", "s2"]);
+        assert_eq!(p2["next_cursor"].as_str(), Some("20:3"));
+
+        // Page 3 (n=2, cursor="20:3"): expects s1 (20), s0 (10) -> next_cursor = null
+        let p3 = call_logs(
+            &app,
+            LogsApiQuery {
+                n: Some(2),
+                cursor: p2["next_cursor"].as_str().map(str::to_string),
+                ..Default::default()
+            },
+        )
+        .await;
+        let srcs3: Vec<&str> = p3["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["src"].as_str().unwrap())
+            .collect();
+        assert_eq!(srcs3, vec!["s1", "s0"]);
+        assert!(p3["next_cursor"].is_null());
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

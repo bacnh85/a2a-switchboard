@@ -24,7 +24,7 @@ terminator in front (see below).
   CSS, and JS are compiled into the binary (rust-embed) — nothing else to mount.
 - State lives in `/data` (`state.json` = peers + tokens, `routing.jsonl` =
   append-only routing log). Mount a persistent volume.
-- Healthcheck: the compose file uses a TCP probe on 9920.
+- Healthcheck: `GET /healthz` is an unauthenticated liveness probe returning `200` with `{"ok":true}` (even when an admin password is set). The compose file can probe `http://127.0.0.1:9920/healthz` or TCP 9920.
 - The container runs as **UID 1000** (non-root). For bind mounts, ensure the
   host directory is writable by that uid: `mkdir -p data && sudo chown 1000:1000 data`.
   Upgrading from ≤0.5? `sudo chown -R 1000:1000 /path/to/data` first, or the
@@ -57,16 +57,26 @@ First run prints the gateway token and bootstrap token. They're also in
 |---|---|---|---|
 | `server.bind` | `AGW_BIND` | `127.0.0.1:9920` | Listen address |
 | `server.data_dir` | `AGW_DATA_DIR` | `data/` | State + routing log directory |
- | `server.heartbeat_sec` | `AGW_HEARTBEAT_SEC` | `30` | Peer health probe interval |
- | `server.cookie_secure` | `AGW_COOKIE_SECURE` | `false` | Mark session cookies `Secure` (TLS terminator in front) |
- | `server.routing_log_max_mb` | `AGW_ROUTING_LOG_MAX_MB` | `64` | `routing.jsonl` size cap before rotating to `.1` (0 = no file log) |
- | `server.audit_previews` | `AGW_AUDIT_PREVIEWS` | `true` | Keep redacted request previews in the audit log |
+| `server.heartbeat_sec` | `AGW_HEARTBEAT_SEC` | `30` | Peer health probe interval |
+| `server.cookie_secure` | `AGW_COOKIE_SECURE` | `false` | Mark session cookies `Secure` (TLS terminator in front) |
+| `server.routing_log_max_mb` | `AGW_ROUTING_LOG_MAX_MB` | `64` | `routing.jsonl` size cap before rotating to `.1` (0 = no file log) |
+| `server.audit_previews` | `AGW_AUDIT_PREVIEWS` | `true` | Keep redacted request previews in the audit log |
+| `server.allow_loopback_urls` | `AGW_ALLOW_LOOPBACK_URLS` | `true` on localhost, `false` otherwise | Allow `localhost` / `127.0.0.0/8` / `::1` peer URLs |
+| `server.reapprove_on_url_change` | `AGW_REAPPROVE_ON_URL_CHANGE` | `false` | Demote manually-accepted peers to `pending` on any URL change |
+| `server.trusted_proxies` | `AGW_TRUSTED_PROXIES` | `[]` (empty) | Reverse-proxy IPs (comma-separated env) whose `X-Forwarded-For` header is trusted |
+| `server.metrics_require_auth` | `AGW_METRICS_REQUIRE_AUTH` | `false` | Always require auth on `/metrics`, even on direct localhost |
 
-### Prometheus metrics
+### Liveness & Prometheus metrics
+
+`GET /healthz` returns `200 OK` with `{"ok":true}` without authentication for container/orchestrator liveness probes.
 
 `GET /metrics` serves the Prometheus text format (v0.0.4). Authentication:
-localhost is always allowed; remote scrapers must present a gateway,
-bootstrap, or peer caller token (`Authorization: Bearer …`). Counters:
+direct localhost requests are allowed unless `AGW_METRICS_REQUIRE_AUTH=true`;
+off-localhost binds, requests carrying reverse-proxy headers (`X-Forwarded-For`,
+`Forwarded`, `X-Real-IP`, `X-Forwarded-Proto`, `X-Forwarded-Host`), or
+requests with a non-local `Host` header must present a gateway, bootstrap, or
+accepted peer `caller_token` (`Authorization: Bearer …`) or a valid admin
+session cookie. Counters:
 `a2a_switchboard_requests_total{src,dst,method,status}`, gauges:
 `a2a_switchboard_peers{state}`, `a2a_switchboard_channels`,
 `a2a_switchboard_uptime_seconds`, `a2a_switchboard_build_info{version}`.

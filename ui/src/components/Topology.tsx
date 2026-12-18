@@ -3,6 +3,7 @@
 // Accept/Reject. Replaces assets/topology.js (0.7.x).
 
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { useLocation } from "wouter-preact";
 import { onSse } from "../lib/sse";
 import { apiPost } from "../lib/api";
 import { toast } from "./ui";
@@ -32,6 +33,7 @@ interface Flow {
 let flowSeq = 0;
 
 export function Topology(props: { peers: TopoPeer[]; onAccept?: (name: string) => void; onReject?: (name: string) => void }) {
+  const [, navigate] = useLocation();
   const [view, setView] = useState({ k: 1, x: 0, y: 0 });
   const [flows, setFlows] = useState<Flow[]>([]);
   const [errEdge, setErrEdge] = useState<Record<string, number>>({}); // dst -> ts
@@ -145,7 +147,7 @@ export function Topology(props: { peers: TopoPeer[]; onAccept?: (name: string) =
           })}
 
           {/* gateway node */}
-          <g class="topo-node" onClick={() => (location.hash = "")} title="gateway (this switchboard)">
+          <g class="topo-node" onClick={() => navigate("/")} title="gateway (this switchboard)">
             <rect class="node-box" x={CX - 44} y={CY - 16} width={88} height={32} rx={9} stroke-width="1.4" style="stroke:var(--accent)" />
             <circle cx={CX - 28} cy={CY} r={3.5} fill="var(--ok)" />
             <text class="node-label" x={CX - 18} y={CY + 4}>
@@ -168,7 +170,7 @@ export function Topology(props: { peers: TopoPeer[]; onAccept?: (name: string) =
                 class="topo-node"
                 onClick={(e) => {
                   if ((e.target as Element).closest("button")) return;
-                  if (!pending) location.href = `/peers/${encodeURIComponent(n.name)}`;
+                  if (!pending) navigate(`/peers/${encodeURIComponent(n.name)}`);
                 }}
               >
                 <rect class="node-box" x={n.x - w / 2} y={n.y - 15} width={w} height={30} rx={15} stroke-width={pending ? 1.6 : 1.2} style={pending ? "stroke:var(--warn)" : undefined} />

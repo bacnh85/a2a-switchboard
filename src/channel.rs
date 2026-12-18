@@ -1,5 +1,5 @@
 use crate::peers::{may_manage, resolve_caller};
-use crate::state::{fingerprint, AppState, PeerState};
+use crate::state::{fingerprint, now, AppState, PeerState};
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -99,25 +99,57 @@ impl Channels {
         let mut secret = [0u8; 32];
         rand::rng().fill_bytes(&mut secret);
         let secret = hex(&secret);
-        self.peers.write().unwrap().insert(
+        let replaced = self.peers.write().unwrap().insert(
             name.to_string(),
             ChannelSlot {
                 tx: tx.clone(),
                 secret: secret.clone(),
             },
         );
+        if let Some(old) = replaced {
+            drop(old.tx);
+            self.fail_peer(name, &old.secret);
+        }
         (rx, tx, secret)
+    }
+
+    /// Drop the channel ONLY if its live slot still matches `secret`,
+    /// failing any pending requests for `(name, secret)` immediately (502).
+    pub fn drop_if_secret(&self, name: &str, secret: &str) -> bool {
+        let removed = {
+            let mut peers = self.peers.write().unwrap();
+            if peers.get(name).is_some_and(|s| s.secret == secret) {
+                peers.remove(name)
+            } else {
+                None
+            }
+        };
+        if let Some(slot) = removed {
+            drop(slot.tx);
+            self.fail_peer(name, secret);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Unconditionally drop any live channel for `name` and fail its pending requests (502).
+    pub fn drop_all(&self, name: &str) {
+        let slot = self.peers.write().unwrap().remove(name);
+        if let Some(slot) = slot {
+            drop(slot.tx);
+            self.fail_peer(name, &slot.secret);
+        }
     }
 
     /// Drop the channel; fail its pending requests immediately (502).
     pub fn drop(&self, name: &str) {
-        let mut peers = self.peers.write().unwrap();
-        let secret = peers.get(name).map(|s| s.secret.clone());
-        peers.remove(name);
-        drop(peers);
-        if let Some(secret) = secret {
-            self.fail_peer(name, &secret);
-        }
+        self.drop_all(name);
+    }
+
+    /// Remove a pending correlation slot if still present (used on timeout/cancellation).
+    pub fn cancel_pending(&self, id: u64) {
+        self.pending.lock().unwrap().remove(&id);
     }
 
     /// Fail all pending requests for (peer, secret) — resolve NOW with 502
@@ -142,12 +174,12 @@ impl Channels {
         }
     }
 
-    /// Push a request down the channel. Returns the completion receiver.
+    /// Push a request down the channel. Returns the correlation id and completion receiver.
     pub fn deliver(
         &self,
         name: &str,
         env_head: EnvelopeHead,
-    ) -> Option<oneshot::Receiver<RespEnvelope>> {
+    ) -> Option<(u64, oneshot::Receiver<RespEnvelope>)> {
         let peers = self.peers.read().unwrap();
         let slot = peers.get(name)?;
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
@@ -171,7 +203,7 @@ impl Channels {
                         tx: otx,
                     },
                 );
-                Some(orx)
+                Some((id, orx))
             }
             Err(mpsc::error::TrySendError::Full(_)) => {
                 // Slow consumer: queue full. Retryable 503, resolved now.
@@ -184,7 +216,7 @@ impl Channels {
                     },
                 );
                 let _ = self.resolve_err(&id, 503, "peer channel lagging");
-                Some(orx)
+                Some((id, orx))
             }
             Err(mpsc::error::TrySendError::Closed(_)) => None,
         }
@@ -271,10 +303,24 @@ pub async fn channel_open(
         None => return crate::auth::unauthorized(),
     };
     let fp = fingerprint(&token);
-    let (name, state) = {
-        let inner = app.inner.read().await;
-        match inner.peers.iter().find(|p| p.name == q.name) {
-            Some(p) if may_manage(&caller, p, &fp) => (p.name.clone(), p.state),
+    let name = {
+        let ts = now();
+        let mut inner = app.inner.write().await;
+        match inner.peers.iter_mut().find(|p| p.name == q.name) {
+            Some(p) if may_manage(&caller, p, &fp) => {
+                if p.state != PeerState::Accepted {
+                    return (StatusCode::FORBIDDEN, "peer is not accepted").into_response();
+                }
+                // Record the peer's real source IP and mark it healthy before
+                // binding the channel so there is no `.await` between `bind`
+                // and `CleanupStream` wrapping.
+                p.last_ip = Some(ip.clone());
+                p.healthy = Some(true);
+                p.last_seen = Some(ts);
+                p.last_ok_ts = Some(ts);
+                p.last_error = None;
+                p.name.clone()
+            }
             Some(_) => {
                 return (StatusCode::FORBIDDEN, "peer name does not match this token")
                     .into_response()
@@ -282,22 +328,16 @@ pub async fn channel_open(
             None => return (StatusCode::NOT_FOUND, "unknown peer").into_response(),
         }
     };
-    if state != PeerState::Accepted {
-        return (StatusCode::FORBIDDEN, "peer is not accepted").into_response();
-    }
 
     let (rx, tx, secret) = app.channels.bind(&name);
+    // Drop our local sender clone so the slot in `app.channels` holds the sole
+    // sender; `drop_all` / `drop_if_secret` / re-bind then immediately closes `rx` on next recv.
+    drop(tx);
     tracing::info!("channel open: {name}");
-    // A live reverse channel is peer-initiated traffic — record the peer's
-    // real source IP (the address the SSE connection came from).
-    {
-        let mut inner = app.inner.write().await;
-        if let Some(p) = inner.peers.iter_mut().find(|p| p.name == name) {
-            p.last_ip = Some(ip.clone());
-        }
-    }
+    app.emit_peers("channel", &name);
+    let stream_secret = secret.clone();
     let stream = async_stream::stream! {
-        yield Ok::<Event, Infallible>(Event::default().event("hello").data(secret.clone()));
+        yield Ok::<Event, Infallible>(Event::default().event("hello").data(stream_secret));
         let mut rx = rx;
         loop {
             match tokio::time::timeout(std::time::Duration::from_secs(15), rx.recv()).await {
@@ -307,11 +347,6 @@ pub async fn channel_open(
                 }
                 Ok(None) => break,
                 Err(_) => {
-                    // keepalive; the mpsc sender's is_closed() tells us the
-                    // peer's SSE stream vanished (receiver dropped).
-                    if tx.is_closed() {
-                        break;
-                    }
                     yield Ok(Event::default().event("ping").data("keepalive"));
                 }
             }
@@ -321,6 +356,7 @@ pub async fn channel_open(
         inner: Box::pin(stream),
         app: app.clone(),
         name,
+        secret,
     };
     Sse::new(cleaned)
         .keep_alive(KeepAlive::new().interval(std::time::Duration::from_secs(15)))
@@ -334,6 +370,7 @@ struct CleanupStream<S> {
     inner: Pin<Box<S>>,
     app: AppState,
     name: String,
+    secret: String,
 }
 
 impl<S: futures_util::Stream<Item = Result<Event, Infallible>>> futures_util::Stream
@@ -348,7 +385,9 @@ impl<S: futures_util::Stream<Item = Result<Event, Infallible>>> futures_util::St
 impl<S> Drop for CleanupStream<S> {
     fn drop(&mut self) {
         tracing::info!("channel drop: {}", self.name);
-        self.app.channels.drop(&self.name);
+        if self.app.channels.drop_if_secret(&self.name, &self.secret) {
+            self.app.emit_peers("channel", &self.name);
+        }
     }
 }
 
@@ -377,7 +416,7 @@ pub async fn channel_response(
     let name_ok = {
         let inner = app.inner.read().await;
         match inner.peers.iter().find(|p| p.name == q.name) {
-            Some(p) => may_manage(&caller, p, &fp),
+            Some(p) => p.state == PeerState::Accepted && may_manage(&caller, p, &fp),
             None => false,
         }
     };
@@ -400,5 +439,64 @@ pub async fn channel_response(
             "unknown, expired, or foreign request id",
         )
             .into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_head() -> EnvelopeHead {
+        EnvelopeHead {
+            method: "POST".into(),
+            path: "/".into(),
+            query: None,
+            headers: HashMap::new(),
+            body_b64: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn rebind_fails_old_pending_and_drop_if_secret_is_guarded() {
+        let ch = Channels::new();
+        let (_rx1, tx1, sec1) = ch.bind("agent-a");
+        drop(tx1);
+
+        let (id1, rx_resp1) = ch.deliver("agent-a", sample_head()).expect("deliver 1");
+        // Rebinding fails pending requests on the superseded channel immediately with 502.
+        let (_rx2, tx2, sec2) = ch.bind("agent-a");
+        drop(tx2);
+        assert_ne!(sec1, sec2);
+
+        let resp1 = rx_resp1.await.expect("502 on replaced channel");
+        assert_eq!(resp1.id, id1);
+        assert_eq!(resp1.status, 502);
+
+        // Stale drop_if_secret with old secret must NOT drop the new live channel.
+        assert!(!ch.drop_if_secret("agent-a", &sec1));
+        assert!(ch.has("agent-a"));
+
+        // Matching secret drops it and returns true.
+        assert!(ch.drop_if_secret("agent-a", &sec2));
+        assert!(!ch.has("agent-a"));
+    }
+
+    #[test]
+    fn cancel_pending_removes_correlation_slot() {
+        let ch = Channels::new();
+        let (_rx, tx, sec) = ch.bind("agent-b");
+        drop(tx);
+        let (id, _orx) = ch.deliver("agent-b", sample_head()).expect("deliver");
+        ch.cancel_pending(id);
+        assert!(!ch.respond(
+            "agent-b",
+            RespEnvelope {
+                id,
+                status: 200,
+                headers: HashMap::new(),
+                body_b64: String::new(),
+                chan_secret: sec,
+            },
+        ));
     }
 }

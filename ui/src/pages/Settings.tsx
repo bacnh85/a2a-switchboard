@@ -93,20 +93,35 @@ function PasswordSection(props: { passwordSet: boolean; onChanged: () => void })
 function HumansSection(props: { humans: SettingsPayload["humans"]; onChanged: () => void }) {
   const [name, setName] = useState("");
   const [busy, setBusy] = useState(false);
-  const [newToken, setNewToken] = useState<string | null>(null);
+  const [newToken, setNewToken] = useState<{ name: string; token: string } | null>(null);
 
   const create = async (e: Event) => {
     e.preventDefault();
     if (!name.trim()) return;
     setBusy(true);
     try {
-      const res = await apiPost<{ token: string }>("/api/settings/humans", { name: name.trim() });
-      setNewToken(res.token);
+      const createdName = name.trim();
+      const res = await apiPost<{ token: string }>("/api/settings/humans", { name: createdName });
+      setNewToken({ name: createdName, token: res.token });
       setName("");
-      toast(`Operator “${name.trim()}” created — copy the token now, it's shown once`, "ok");
+      toast(`Operator “${createdName}” created — copy the token now, it's shown once`, "ok");
       props.onChanged();
     } catch (e2) {
       toast(e2 instanceof Error ? e2.message : "create failed", "bad");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const rotate = async (n: string) => {
+    setBusy(true);
+    try {
+      const res = await apiPost<{ token: string }>(`/api/settings/humans/${encodeURIComponent(n)}/rotate`);
+      setNewToken({ name: n, token: res.token });
+      toast(`Rotated token for “${n}”`, "ok");
+      props.onChanged();
+    } catch (e2) {
+      toast(e2 instanceof Error ? e2.message : "rotate failed", "bad");
     } finally {
       setBusy(false);
     }
@@ -142,9 +157,9 @@ function HumansSection(props: { humans: SettingsPayload["humans"]; onChanged: ()
         {newToken && (
           <div style="margin-bottom:14px" class="panel">
             <div style="font-size:0.82rem;font-weight:600;margin-bottom:6px">
-              Token for the new operator — shown once:
+              Token for <span class="mono">{newToken.name}</span> — shown once:
             </div>
-            <TokenRow token={newToken} reveal />
+            <TokenRow key={newToken.token} token={newToken.token} reveal />
           </div>
         )}
         {props.humans.length === 0 ? (
@@ -173,8 +188,11 @@ function HumansSection(props: { humans: SettingsPayload["humans"]; onChanged: ()
                     <td>
                       <TokenRow token={h.token} />
                     </td>
-                    <td style="text-align:right">
-                      <Btn variant="danger" size="sm" onClick={() => remove(h.name)}>
+                    <td style="text-align:right;white-space:nowrap">
+                      <Btn variant="ghost" size="sm" disabled={busy} onClick={() => rotate(h.name)}>
+                        Rotate
+                      </Btn>{" "}
+                      <Btn variant="danger" size="sm" disabled={busy} onClick={() => remove(h.name)}>
                         Delete
                       </Btn>
                     </td>
@@ -190,7 +208,18 @@ function HumansSection(props: { humans: SettingsPayload["humans"]; onChanged: ()
 }
 
 function TokensSection(props: { data: SettingsPayload; onChanged: () => void }) {
+  const [confirmGateway, setConfirmGateway] = useState(false);
   const [confirmBootstrap, setConfirmBootstrap] = useState(false);
+  const regenGateway = async () => {
+    try {
+      await apiPost("/api/settings/gateway/regenerate");
+      toast("Gateway token regenerated", "ok");
+      setConfirmGateway(false);
+      props.onChanged();
+    } catch (e) {
+      toast(e instanceof Error ? e.message : "regenerate failed", "bad");
+    }
+  };
   const regen = async () => {
     try {
       await apiPost("/api/settings/bootstrap/regenerate");
@@ -209,9 +238,26 @@ function TokensSection(props: { data: SettingsPayload; onChanged: () => void }) 
         <span class="hint">agents authenticate with these — treat them like secrets</span>
       </div>
       <div class="panel">
-        <div class="field">
+        <div class="field" style="margin-bottom:10px">
           <label>Gateway API token — agents pending your approval</label>
           <TokenRow token={props.data.gateway_token} />
+        </div>
+        <div style="margin-bottom:16px">
+          {confirmGateway ? (
+            <div style="display:flex;gap:8px;align-items:center">
+              <span style="font-size:0.82rem;color:var(--warn)">Invalidate the old gateway token?</span>
+              <Btn variant="danger" size="sm" onClick={regenGateway}>
+                Confirm
+              </Btn>
+              <Btn variant="ghost" size="sm" onClick={() => setConfirmGateway(false)}>
+                Cancel
+              </Btn>
+            </div>
+          ) : (
+            <Btn variant="ghost" size="sm" onClick={() => setConfirmGateway(true)}>
+              Regenerate gateway token
+            </Btn>
+          )}
         </div>
         <div class="field" style="margin-bottom:10px">
           <label>Bootstrap token — auto-accepts registration (careful)</label>

@@ -110,9 +110,13 @@ export function renderMarkdown(text: string): JSX.Element {
       continue;
     }
     const para: string[] = [];
-    while (i < lines.length && lines[i].trim() !== "" && !/^(#|```|> |\* )/.test(lines[i])) {
+    while (i < lines.length && lines[i].trim() !== "" && !/^(#{1,3}\s|```|> |[-*]\s)/.test(lines[i])) {
       para.push(lines[i]);
       i++;
+    }
+    if (para.length === 0) {
+      i++;
+      continue;
     }
     blocks.push(<p key={key++} style="margin:0;white-space:pre-wrap">{inline(para.join("\n"), `p${key}`)}</p>);
   }

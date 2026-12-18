@@ -1,4 +1,5 @@
 import { useEffect, useState } from "preact/hooks";
+import { Link } from "wouter-preact";
 import { apiGet, apiPost } from "../lib/api";
 import { onSse } from "../lib/sse";
 import { identityIdx, relTime } from "../lib/format";
@@ -86,9 +87,9 @@ export function Peers() {
                 {data.pending.map((p) => (
                   <tr key={p.name} class="row-warn">
                     <td>
-                      <a href={`/peers/${encodeURIComponent(p.name)}`} class="mono">
+                      <Link href={`/peers/${encodeURIComponent(p.name)}`} class="mono">
                         {p.name}
-                      </a>
+                      </Link>
                     </td>
                     <td class="mono cell-ellip" title={p.url ?? ""}>
                       {p.url ?? "—"}
@@ -169,9 +170,9 @@ export function Peers() {
                 {data.revoked.map((p) => (
                   <tr key={p.name}>
                     <td>
-                      <a href={`/peers/${encodeURIComponent(p.name)}`} class="mono">
+                      <Link href={`/peers/${encodeURIComponent(p.name)}`} class="mono">
                         {p.name}
-                      </a>
+                      </Link>
                     </td>
                     <td class="mono cell-ellip hide-sm" title={p.url ?? ""}>
                       {p.url ?? "—"}
@@ -228,9 +229,9 @@ function PeerActionsRow(props: {
           <span class={`avatar`} style={`background:var(--c${identityIdx(p.name)}-bg);color:var(--c${identityIdx(p.name)});width:24px;height:24px;font-size:0.72rem`}>
             {p.name.slice(0, 2).toUpperCase()}
           </span>
-          <a href={`/peers/${encodeURIComponent(p.name)}`} class="mono">
+          <Link href={`/peers/${encodeURIComponent(p.name)}`} class="mono">
             {p.name}
-          </a>
+          </Link>
           {human && <Badge tone="accent">operator</Badge>}
           {p.channel && <Badge mono title="reverse channel active">⛓</Badge>}
         </span>
@@ -260,16 +261,20 @@ function PeerActionsRow(props: {
         <RelTimeCell ts={r.last_activity} />
       </td>
       <td style="text-align:right;white-space:nowrap">
-        <a href={`/chat?conv=${encodeURIComponent(convWith(p.name))}`}>
-          <Btn variant="ghost" size="sm">
-            Chat
-          </Btn>
-        </a>{" "}
-        <a href={`/peers/${encodeURIComponent(p.name)}`}>
+        {!human && (
+          <>
+            <Link href={`/chat?conv=${encodeURIComponent(convWith(p.name))}`}>
+              <Btn variant="ghost" size="sm">
+                Chat
+              </Btn>
+            </Link>{" "}
+          </>
+        )}
+        <Link href={`/peers/${encodeURIComponent(p.name)}`}>
           <Btn variant="ghost" size="sm">
             Details
           </Btn>
-        </a>{" "}
+        </Link>{" "}
         {confirming ? (
           <>
             <span style="font-size:0.8rem;color:var(--bad);margin-right:6px">Revoke access?</span>

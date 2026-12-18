@@ -73,6 +73,9 @@ pub async fn api_login(
 
 /// POST /api/logout — drop the session (JSON flavor).
 pub async fn api_logout(State(app): State<AppState>, headers: HeaderMap) -> Response {
+    if !csrf_ok(&headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     if let Some(t) = session_token(&headers) {
         app.drop_session(&t);
     }
@@ -80,6 +83,9 @@ pub async fn api_logout(State(app): State<AppState>, headers: HeaderMap) -> Resp
 }
 
 pub async fn logout(State(app): State<AppState>, headers: HeaderMap) -> Response {
+    if !csrf_ok(&headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     if let Some(t) = session_token(&headers) {
         app.drop_session(&t);
     }
@@ -97,14 +103,18 @@ pub fn session_token(headers: &HeaderMap) -> Option<String> {
         .map(str::to_string)
 }
 
-pub fn session_response(resp: impl IntoResponse, token: String) -> Response {
-    let resp = resp.into_response();
-    let (mut parts, body) = resp.into_parts();
-    let secure = if crate::admin::COOKIE_SECURE.load(std::sync::atomic::Ordering::Relaxed) {
+fn cookie_secure_attr() -> &'static str {
+    if crate::admin::COOKIE_SECURE.load(std::sync::atomic::Ordering::Relaxed) {
         " Secure;"
     } else {
         ""
-    };
+    }
+}
+
+pub fn session_response(resp: impl IntoResponse, token: String) -> Response {
+    let resp = resp.into_response();
+    let (mut parts, body) = resp.into_parts();
+    let secure = cookie_secure_attr();
     parts.headers.insert(
         header::SET_COOKIE,
         format!(
@@ -120,13 +130,38 @@ pub fn session_response(resp: impl IntoResponse, token: String) -> Response {
 fn clear_session(resp: impl IntoResponse) -> Response {
     let resp = resp.into_response();
     let (mut parts, body) = resp.into_parts();
+    let secure = cookie_secure_attr();
     parts.headers.insert(
         header::SET_COOKIE,
-        format!("{COOKIE}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0")
+        format!("{COOKIE}=; HttpOnly; SameSite=Lax;{secure} Path=/; Max-Age=0")
             .parse()
             .unwrap(),
     );
     Response::from_parts(parts, body)
+}
+
+/// CSRF origin check: when `Origin` is present, require `Host` and exact
+/// `http://{host}` or `https://{host}` match; when `Origin` is absent, reject
+/// `Sec-Fetch-Site` values other than `same-origin` or `none`.
+pub fn csrf_ok(headers: &HeaderMap) -> bool {
+    if let Some(origin_val) = headers.get(header::ORIGIN) {
+        let Ok(origin) = origin_val.to_str() else {
+            return false;
+        };
+        let Some(host) = headers.get(header::HOST).and_then(|h| h.to_str().ok()) else {
+            return false;
+        };
+        return origin == format!("http://{host}") || origin == format!("https://{host}");
+    }
+    if let Some(sfs_val) = headers.get("sec-fetch-site") {
+        let Ok(sfs) = sfs_val.to_str() else {
+            return false;
+        };
+        if sfs != "same-origin" && sfs != "none" {
+            return false;
+        }
+    }
+    true
 }
 
 /// Gate for admin pages: no-op until a password is set, then requires a session.
@@ -138,27 +173,13 @@ pub async fn require_admin(
 ) -> Response {
     // CSRF: state-changing requests must originate from our own origin.
     // SameSite=Lax already blocks cross-site POSTs in modern browsers; the
-    // Origin check closes older browsers and exotic vectors (issue #5).
+    // Origin / Sec-Fetch-Site check closes older browsers and exotic vectors.
     if req.method() != axum::http::Method::GET
         && req.method() != axum::http::Method::HEAD
         && req.uri().path() != "/login"
+        && !csrf_ok(&headers)
     {
-        let ok = match headers.get(header::ORIGIN).and_then(|o| o.to_str().ok()) {
-            Some(origin) => {
-                origin.starts_with('/')
-                    || req
-                        .headers()
-                        .get(header::HOST)
-                        .and_then(|h| h.to_str().ok())
-                        .is_some_and(|host| origin.ends_with(&format!("://{host}")))
-            }
-            // No Origin header (curl, API clients) — SameSite plus session
-            // auth cover these; do not break non-browser use.
-            None => true,
-        };
-        if !ok {
-            return StatusCode::FORBIDDEN.into_response();
-        }
+        return StatusCode::FORBIDDEN.into_response();
     }
     if !app.admin_set().await {
         return next.run(req).await;
@@ -178,5 +199,58 @@ pub async fn require_admin(
         StatusCode::UNAUTHORIZED.into_response()
     } else {
         Redirect::to("/login").into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    fn hdrs(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for (k, v) in pairs {
+            h.insert(
+                axum::http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                HeaderValue::from_str(v).unwrap(),
+            );
+        }
+        h
+    }
+
+    #[test]
+    fn csrf_origin_and_sec_fetch_site() {
+        assert!(csrf_ok(&hdrs(&[
+            ("origin", "http://127.0.0.1:9920"),
+            ("host", "127.0.0.1:9920")
+        ])));
+        assert!(csrf_ok(&hdrs(&[
+            ("origin", "https://gw.example.com"),
+            ("host", "gw.example.com")
+        ])));
+        assert!(!csrf_ok(&hdrs(&[
+            ("origin", "null"),
+            ("host", "127.0.0.1:9920")
+        ])));
+        assert!(!csrf_ok(&hdrs(&[
+            ("origin", "/login"),
+            ("host", "127.0.0.1:9920")
+        ])));
+        assert!(!csrf_ok(&hdrs(&[("origin", "http://127.0.0.1:9920")])));
+        assert!(!csrf_ok(&hdrs(&[
+            ("origin", "http://evil.com://127.0.0.1:9920"),
+            ("host", "127.0.0.1:9920")
+        ])));
+        assert!(!csrf_ok(&hdrs(&[
+            ("origin", "http://127.0.0.1:9921"),
+            ("host", "127.0.0.1:9920")
+        ])));
+
+        // Absent Origin -> check Sec-Fetch-Site
+        assert!(csrf_ok(&hdrs(&[])));
+        assert!(csrf_ok(&hdrs(&[("sec-fetch-site", "same-origin")])));
+        assert!(csrf_ok(&hdrs(&[("sec-fetch-site", "none")])));
+        assert!(!csrf_ok(&hdrs(&[("sec-fetch-site", "cross-site")])));
+        assert!(!csrf_ok(&hdrs(&[("sec-fetch-site", "same-site")])));
     }
 }

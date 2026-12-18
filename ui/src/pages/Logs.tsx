@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from "preact/hooks";
+import { useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { useSearch } from "wouter-preact";
 import { apiGet, qs } from "../lib/api";
 import { onSse } from "../lib/sse";
 import { fmtBytes, fmtMs, taskStateDisplay, taskTone } from "../lib/format";
@@ -18,8 +19,8 @@ interface Filters {
 
 const EMPTY: Filters = { src: "", dst: "", status: "", method: "", errors: false, from: "", to: "" };
 
-function filtersFromUrl(): Filters {
-  const u = new URLSearchParams(location.search);
+function filtersFromSearch(search: string): Filters {
+  const u = new URLSearchParams(search);
   return {
     src: u.get("src") ?? "",
     dst: u.get("dst") ?? "",
@@ -40,13 +41,23 @@ function localToTs(v: string, endOfDay = false): number | null {
 }
 
 export function Logs() {
-  const [filters, setFilters] = useState<Filters>(filtersFromUrl);
+  const search = useSearch();
+  const [filters, setFilters] = useState<Filters>(() => filtersFromSearch(search));
   const [entries, setEntries] = useState<RouteEntry[] | null>(null);
-  const [cursor, setCursor] = useState<number | null>(null);
+  const [cursor, setCursor] = useState<string | null>(null);
   const [total, setTotal] = useState(0);
   const [error, setError] = useState("");
   const [detail, setDetail] = useState<RouteEntry | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
+  const lastWrittenSearch = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (search === lastWrittenSearch.current) {
+      lastWrittenSearch.current = null;
+      return;
+    }
+    setFilters(filtersFromSearch(search));
+  }, [search]);
 
   const query = useMemo(() => {
     const fromTs = localToTs(filters.from);
@@ -66,7 +77,12 @@ export function Logs() {
   useEffect(() => {
     const u = new URLSearchParams();
     for (const [k, v] of Object.entries(query)) if (v) u.set(k, String(v));
-    history.replaceState(null, "", `/logs${u.toString() ? `?${u}` : ""}`);
+    const qsStr = u.toString();
+    const targetUrl = `/logs${qsStr ? `?${qsStr}` : ""}`;
+    if (targetUrl !== location.pathname + location.search) {
+      lastWrittenSearch.current = qsStr;
+      history.replaceState(null, "", targetUrl);
+    }
   }, [query]);
 
   useEffect(() => {
@@ -74,7 +90,7 @@ export function Logs() {
     apiGet<LogsPayload>(`/api/logs${qs({ ...query, n: 500 })}`)
       .then((d) => {
         setEntries(d.entries);
-        setCursor(d.next_before_ts);
+        setCursor(d.next_cursor ?? (d.next_before_ts != null ? `${d.next_before_ts}:0` : null));
         setTotal(d.total_matched);
         setError("");
       })
@@ -93,9 +109,9 @@ export function Logs() {
     if (cursor === null || loadingMore) return;
     setLoadingMore(true);
     try {
-      const d = await apiGet<LogsPayload>(`/api/logs${qs({ ...query, n: 500, before: cursor })}`);
+      const d = await apiGet<LogsPayload>(`/api/logs${qs({ ...query, n: 500, cursor })}`);
       setEntries((es) => [...(es ?? []), ...d.entries]);
-      setCursor(d.next_before_ts);
+      setCursor(d.next_cursor ?? (d.next_before_ts != null ? `${d.next_before_ts}:0` : null));
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {

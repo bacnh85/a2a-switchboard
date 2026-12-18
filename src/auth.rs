@@ -4,27 +4,65 @@ use std::convert::Infallible;
 use std::net::SocketAddr;
 use subtle::ConstantTimeEq;
 
+fn normalize_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
+    match ip {
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => std::net::IpAddr::V4(v4),
+            None => std::net::IpAddr::V6(v6),
+        },
+        v4 => v4,
+    }
+}
+
 /// Infallible client-IP extractor: falls back to "unknown" when connect info
-/// is absent (e.g. tower::ServiceExt::oneshot in tests).
+/// is absent (e.g. tower::ServiceExt::oneshot in tests). Trusts
+/// `X-Forwarded-For` only when the TCP peer IP is in `trusted_proxies`.
 pub struct ClientIp(pub String);
 
-impl<S: Send + Sync> axum::extract::FromRequestParts<S> for ClientIp {
+impl axum::extract::FromRequestParts<crate::state::AppState> for ClientIp {
     type Rejection = Infallible;
     async fn from_request_parts(
         parts: &mut axum::http::request::Parts,
-        _: &S,
+        state: &crate::state::AppState,
     ) -> Result<Self, Self::Rejection> {
-        let ip = parts
+        let sock_ip = parts
             .extensions
             .get::<axum::extract::ConnectInfo<SocketAddr>>()
-            .map(|a| a.0.ip().to_string())
-            .or_else(|| {
-                parts
-                    .extensions
-                    .get::<SocketAddr>()
-                    .map(|a| a.ip().to_string())
-            })
-            .unwrap_or_else(|| "unknown".into());
+            .map(|a| a.0.ip())
+            .or_else(|| parts.extensions.get::<SocketAddr>().map(|a| a.ip()));
+
+        let ip = match sock_ip {
+            Some(ip) => {
+                let ip = normalize_ip(ip);
+                let trusted = state.trusted_proxies.read().unwrap();
+                let is_trusted = |candidate: &std::net::IpAddr| {
+                    let norm = normalize_ip(*candidate);
+                    trusted.iter().any(|p| normalize_ip(*p) == norm)
+                };
+                if !trusted.is_empty() && is_trusted(&ip) {
+                    let xff_ips: Vec<std::net::IpAddr> = parts
+                        .headers
+                        .get_all("x-forwarded-for")
+                        .iter()
+                        .filter_map(|v| v.to_str().ok())
+                        .flat_map(|s| s.split(','))
+                        .filter_map(|part| part.trim().parse::<std::net::IpAddr>().ok())
+                        .collect();
+                    xff_ips
+                        .iter()
+                        .rev()
+                        .find(|candidate| !is_trusted(candidate))
+                        .or_else(|| xff_ips.first())
+                        .copied()
+                        .map(normalize_ip)
+                        .unwrap_or(ip)
+                        .to_string()
+                } else {
+                    ip.to_string()
+                }
+            }
+            None => "unknown".into(),
+        };
         Ok(ClientIp(ip))
     }
 }
@@ -116,4 +154,66 @@ pub fn too_many() -> Response {
         axum::http::HeaderValue::from_static("60"),
     );
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::extract::{ConnectInfo, FromRequestParts};
+    use axum::http::Request;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    #[tokio::test]
+    async fn client_ip_respects_trusted_proxies() {
+        let dir = std::env::temp_dir().join(format!("agw-clientip-{}", crate::state::gen_token()));
+        let app = std::sync::Arc::new(crate::state::App::load(dir.clone()).await.unwrap());
+
+        // Untrusted proxy (trusted_proxies empty) -> ignore XFF
+        let mut req = Request::builder()
+            .header("x-forwarded-for", "1.2.3.4")
+            .body(())
+            .unwrap();
+        req.extensions_mut().insert(ConnectInfo(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+            1234,
+        )));
+        let (mut parts, _) = req.into_parts();
+        let ClientIp(ip) = ClientIp::from_request_parts(&mut parts, &app)
+            .await
+            .unwrap();
+        assert_eq!(ip, "10.0.0.2");
+
+        // Trusted proxy -> pick rightmost non-trusted XFF IP
+        *app.trusted_proxies.write().unwrap() = vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))];
+        let mut req = Request::builder()
+            .header("x-forwarded-for", "9.9.9.9, 203.0.113.5, 10.0.0.2")
+            .body(())
+            .unwrap();
+        req.extensions_mut().insert(ConnectInfo(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+            1234,
+        )));
+        let (mut parts, _) = req.into_parts();
+        let ClientIp(ip) = ClientIp::from_request_parts(&mut parts, &app)
+            .await
+            .unwrap();
+        assert_eq!(ip, "203.0.113.5");
+
+        // Dual-stack IPv4-mapped IPv6 socket IP matches IPv4 trusted proxy entry
+        let mut req = Request::builder()
+            .header("x-forwarded-for", "203.0.113.9, ::ffff:10.0.0.2")
+            .body(())
+            .unwrap();
+        req.extensions_mut().insert(ConnectInfo(SocketAddr::new(
+            IpAddr::V6("::ffff:10.0.0.2".parse().unwrap()),
+            1234,
+        )));
+        let (mut parts, _) = req.into_parts();
+        let ClientIp(ip) = ClientIp::from_request_parts(&mut parts, &app)
+            .await
+            .unwrap();
+        assert_eq!(ip, "203.0.113.9");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
